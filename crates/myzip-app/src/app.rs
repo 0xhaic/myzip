@@ -1500,6 +1500,8 @@ impl MyZipApp {
             .and_then(|s| s.to_str())
             .unwrap_or("archive")
             .to_string();
+        // 仅「解压全部文件」成功后自动关闭窗口；仅选中项/单文件解压不关窗。
+        let close_on_complete = options.selected_paths.is_none();
 
         let cancel_token = CancelToken::new();
         let latest_progress: Arc<Mutex<Option<ProgressEvent>>> = Arc::new(Mutex::new(None));
@@ -1557,8 +1559,18 @@ impl MyZipApp {
                         {
                             a.cached_password = options.password.clone();
                         }
+                        let has_more_queued = !app.pending_extract_queue.is_empty();
+                        let will_close = close_on_complete && !has_more_queued;
                         if reveal_in_finder {
-                            app.reveal_in_finder(&extract_res.output_dir, cx);
+                            if will_close {
+                                // 退出前同步触发 Finder 定位，避免随进程退出丢失请求。
+                                let _ = Command::new("/usr/bin/open")
+                                    .arg("-R")
+                                    .arg(&extract_res.output_dir)
+                                    .status();
+                            } else {
+                                app.reveal_in_finder(&extract_res.output_dir, cx);
+                            }
                         }
                         let msg = format!(
                             "解压完成，已输出至 {}",
@@ -1570,7 +1582,14 @@ impl MyZipApp {
                             Some(extract_res.output_dir),
                             cx,
                         );
-                        app.drain_next_queued_extract(cx);
+                        if has_more_queued {
+                            app.drain_next_queued_extract(cx);
+                        } else if will_close {
+                            app.modal = None;
+                            app.active_text_field = None;
+                            app.pending_extract_queue.clear();
+                            cx.quit();
+                        }
                     }
                     Err(ArchiveError::EncryptedHeaderNeedsPassword) => {
                         app.show_password_dialog(
