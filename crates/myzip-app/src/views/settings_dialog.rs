@@ -7,8 +7,8 @@ use myzip_core::{ArchiveFormat, CompressionLevel, ConflictPolicy, ExtractMode};
 use crate::app::MyZipApp;
 use crate::icons::{APP_ICON_PNG_PATH, IconName, icon};
 use crate::state::{
-    ActiveModal, FinderExtensionState, FinderMenuGroup, FinderMenuItemId, SettingsDialogState,
-    SettingsTab, conflict_policy_label, extract_mode_label,
+    ActiveModal, DoubleClickArchiveAction, FinderExtensionState, FinderMenuGroup, FinderMenuItemId,
+    SettingsDialogState, SettingsTab, conflict_policy_label, extract_mode_label,
 };
 use crate::theme::{Theme, ThemeMode};
 
@@ -209,6 +209,45 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(px(14.0))
+        // Double-click archive default action
+        .child(group_card(
+            "双击压缩包默认动作",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(render_double_click_action_card(
+                            "pref-double-click-open",
+                            IconName::Open,
+                            DoubleClickArchiveAction::OpenInMyZip,
+                            prefs.double_click_archive_action == DoubleClickArchiveAction::OpenInMyZip,
+                            false,
+                            theme,
+                            cx,
+                        ))
+                        .child(render_double_click_action_card(
+                            "pref-double-click-smart-extract",
+                            IconName::SmartExtract,
+                            DoubleClickArchiveAction::SmartExtract,
+                            prefs.double_click_archive_action
+                                == DoubleClickArchiveAction::SmartExtract,
+                            true,
+                            theme,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("在访达中双击压缩包或通过系统打开时的默认动作；选择「智能解压」后将不打开浏览窗口，直接解压到目标位置。"),
+                ),
+            theme,
+        ))
         // Extract default mode group
         .child(group_card(
             "解压默认行为",
@@ -341,6 +380,89 @@ fn render_general_tab(
                 )),
             theme,
         ))
+        .into_any_element()
+}
+
+fn render_double_click_action_card(
+    id: &'static str,
+    icon_name: IconName,
+    action: DoubleClickArchiveAction,
+    active: bool,
+    amber: bool,
+    theme: &Theme,
+    cx: &mut Context<MyZipApp>,
+) -> AnyElement {
+    let accent = if amber {
+        theme.brand_amber
+    } else {
+        theme.accent_primary
+    };
+    let active_bg = if amber {
+        theme.brand_amber_subtle
+    } else {
+        theme.accent_primary_subtle
+    };
+
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .p(px(11.0))
+        .rounded(px(8.0))
+        .bg(if active { active_bg } else { theme.bg_modal })
+        .border_1()
+        .border_color(if active { accent } else { theme.border_subtle })
+        .flex()
+        .items_start()
+        .gap(px(9.0))
+        .cursor_pointer()
+        .hover(|s| if active { s } else { s.bg(theme.bg_hover) })
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.set_double_click_archive_action(action, cx);
+        }))
+        // Radio dot
+        .child(
+            div()
+                .mt(px(1.5))
+                .size(px(15.0))
+                .rounded(px(7.5))
+                .border_2()
+                .border_color(if active { accent } else { theme.border_strong })
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .children(active.then(|| div().size(px(7.0)).rounded(px(3.5)).bg(accent))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(icon_name, 14.0, if active { accent } else { theme.text_secondary }))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(action.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_secondary)
+                        .child(action.description()),
+                ),
+        )
         .into_any_element()
 }
 

@@ -25,13 +25,14 @@ use crate::menus::{
 };
 use crate::state::{
     ActiveModal, AppView, BrowseViewMode, CompressDialogState, ConflictDialogState,
-    ContextMenuState, DeleteConfirmState, DragHoverState, ExtractDialogState,
-    FINDER_EXTENSION_BUNDLE_ID, FinderActionRequest, FinderExtensionState, FinderExtensionStatus,
-    FinderMenuItemId, InfoDialogMode, InitialLaunchEvent, OpenArchiveState, PasswordDialogState,
-    PasswordPurpose, PreviewPaneState, ProgressSheetState, SettingsDialogState, TextFieldId,
-    ToastKind, ToastNotification, UserPreferences, build_temp_open_dir, default_downloads_dir,
-    expand_tilde, friendly_error_message, is_known_archive_path, shorten_home_path,
-    unique_archive_output_path, validate_extracted_open_file,
+    ContextMenuState, DeleteConfirmState, DoubleClickArchiveAction, DragHoverState,
+    ExtractDialogState, FINDER_EXTENSION_BUNDLE_ID, FinderActionRequest, FinderExtensionState,
+    FinderExtensionStatus, FinderMenuItemId, InfoDialogMode, InitialLaunchEvent, OpenArchiveState,
+    PasswordDialogState, PasswordPurpose, PreviewPaneState, ProgressSheetState,
+    SettingsDialogState, TextFieldId, ToastKind, ToastNotification, UserPreferences,
+    build_temp_open_dir, default_downloads_dir, expand_tilde, friendly_error_message,
+    is_known_archive_path, shorten_home_path, unique_archive_output_path,
+    validate_extracted_open_file,
 };
 use crate::theme::{Theme, UI_FONT};
 use crate::views;
@@ -117,7 +118,7 @@ impl MyZipApp {
             Some(InitialLaunchEvent::OpenPath(path)) => {
                 if path.exists() {
                     if is_known_archive_path(&path) {
-                        app.open_archive_path(path, None, cx);
+                        app.open_archive_from_external(path, cx);
                     } else {
                         app.open_compress_dialog(vec![path], cx);
                     }
@@ -369,9 +370,9 @@ impl MyZipApp {
             return;
         }
 
-        // Single known archive -> open it directly.
+        // Single known archive -> follow the configured default double-click action.
         if paths.len() == 1 && is_known_archive_path(&paths[0]) {
-            self.open_archive_path(paths[0].clone(), None, cx);
+            self.open_archive_from_external(paths[0].clone(), cx);
             return;
         }
 
@@ -1151,6 +1152,18 @@ impl MyZipApp {
             preloaded_entries: None,
         };
         self.begin_smart_extract(job, cx);
+    }
+
+    /// 双击压缩包 / 外部系统打开压缩包的统一入口（包括访达「打开方式」、Dock 拖放与拖入窗口）。
+    /// 根据偏好设置「双击压缩包默认动作」决定是浏览打开还是直接智能解压。
+    fn open_archive_from_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if is_known_archive_path(&path)
+            && self.preferences.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+        {
+            self.trigger_smart_extract_path(path, cx);
+        } else {
+            self.open_archive_path(path, None, cx);
+        }
     }
 
     /// 智能解压统一入口：先在后台检测目标位置同名文件冲突。
@@ -2929,6 +2942,16 @@ impl MyZipApp {
     // ========================================================================
     // Preferences, Recents, Finder, Clipboard & Toasts
     // ========================================================================
+
+    pub fn set_double_click_archive_action(
+        &mut self,
+        action: DoubleClickArchiveAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.double_click_archive_action = action;
+        self.preferences.save();
+        cx.notify();
+    }
 
     pub fn update_preferences(
         &mut self,

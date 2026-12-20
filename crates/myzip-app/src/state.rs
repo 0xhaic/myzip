@@ -432,6 +432,35 @@ pub enum InitialLaunchEvent {
     FinderAction(FinderActionRequest),
 }
 
+/// Default action when double-clicking an archive in Finder or opening it from the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DoubleClickArchiveAction {
+    /// Open the archive in MyZip's browser window (default behavior).
+    #[default]
+    OpenInMyZip,
+    /// Immediately run Bandizip Smart Auto-Extract without opening the browser window.
+    SmartExtract,
+}
+
+impl DoubleClickArchiveAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenInMyZip => "用 MyZip 打开",
+            Self::SmartExtract => "智能解压",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::OpenInMyZip => "在 MyZip 窗口中浏览压缩包内容",
+            Self::SmartExtract => {
+                "不打开浏览窗口，按智能解压规则直接解压到压缩包所在目录"
+            }
+        }
+    }
+}
+
 /// Persistent user preferences saved at `~/Library/Application Support/MyZip/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -448,6 +477,7 @@ pub struct UserPreferences {
     pub theme_mode: ThemeMode,
     pub recent_archives: Vec<RecentArchive>,
     pub finder_menu: FinderMenuConfig,
+    pub double_click_archive_action: DoubleClickArchiveAction,
 }
 
 impl Default for UserPreferences {
@@ -463,6 +493,7 @@ impl Default for UserPreferences {
             theme_mode: ThemeMode::System,
             recent_archives: Vec::new(),
             finder_menu: FinderMenuConfig::default(),
+            double_click_archive_action: DoubleClickArchiveAction::OpenInMyZip,
         }
     }
 }
