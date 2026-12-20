@@ -1,0 +1,33 @@
+# Rust / Cargo
+target/
+*.rs.bk
+
+# macOS
+.DS_Store
+._*
+
+# Build, bundle, and profile artifacts
+*.app
+*.appex
+*.dSYM
+*.dmg
+*.pkg
+*.o
+*.profraw
+*.profdata
+
+# Local environment and editor state
+.env
+.env.*
+!.env.example
+!.env.template
+.idea/
+.vscode/
+
+# Fetched 7-Zip runtime binary and docs (reproducible via scripts/fetch-7z.sh)
+# Keep vendor/7z/manifest.json and vendor/7z/License.txt tracked in Git.
+vendor/7z/7zz
+vendor/7z/MANUAL/
+vendor/7z/History.txt
+vendor/7z/readme.txt
+vendor/7z/.cache/

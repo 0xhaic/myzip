@@ -1,0 +1,1508 @@
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local, TimeZone};
+use gpui::{Pixels, Point};
+use myzip_core::{
+    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveInfo, ArchiveListing, ArchiveTree,
+    CancelToken, CompressionLevel, ConflictPolicy, ExtractMode, ExtractOptions, PreviewResult,
+    ProgressPhase, SortColumn, SortDirection, TestResult, TreeNode, analyze_smart_extract,
+    archive_stem,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::theme::ThemeMode;
+
+/// Maximum number of recent archives retained in `settings.json`.
+pub const MAX_RECENT_ARCHIVES: usize = 8;
+
+/// Top-level view mode of the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppView {
+    Home,
+    ArchiveBrowser,
+}
+
+/// File table browsing mode inside an open archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BrowseViewMode {
+    #[default]
+    Tree,
+    Flat,
+}
+
+/// Identifies every keyboard-editable text field across the app and modals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextFieldId {
+    Search,
+    PasswordDialog,
+    ExtractDestination,
+    ExtractPassword,
+    CompressOutputDir,
+    CompressOutputName,
+    CompressPassword,
+    CompressPasswordConfirm,
+    CompressCustomSplit,
+}
+
+impl TextFieldId {
+    pub fn is_masked_password(self) -> bool {
+        matches!(
+            self,
+            Self::PasswordDialog
+                | Self::ExtractPassword
+                | Self::CompressPassword
+                | Self::CompressPasswordConfirm
+        )
+    }
+}
+
+/// A recently opened archive record persisted in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentArchive {
+    pub path: PathBuf,
+    pub format_label: String,
+    pub size_bytes: u64,
+    pub opened_at_unix: i64,
+}
+
+impl RecentArchive {
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string()
+    }
+
+    pub fn parent_display(&self) -> String {
+        self.path
+            .parent()
+            .map(shorten_home_path)
+            .unwrap_or_default()
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+}
+
+/// Finder Sync Extension bundle identifier (`finder-extension/Info.plist`).
+pub const FINDER_EXTENSION_BUNDLE_ID: &str = "com.myzip.app.FinderSync";
+
+/// Logical group for Finder right-click submenu items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FinderMenuGroup {
+    Compress,
+    Extract,
+}
+
+/// Canonical 10 action IDs shared between MyZip Settings and `MyZipFinderSync.appex`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinderMenuItemId {
+    CompressDialog,
+    #[serde(rename = "compress_7z")]
+    Compress7z,
+    CompressZip,
+    CompressTarGz,
+    CompressEncrypted,
+    SmartExtract,
+    ExtractToFolder,
+    ExtractDialog,
+    BrowseArchive,
+    TestArchive,
+}
+
+impl FinderMenuItemId {
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::CompressDialog,
+            Self::Compress7z,
+            Self::CompressZip,
+            Self::CompressTarGz,
+            Self::CompressEncrypted,
+            Self::SmartExtract,
+            Self::ExtractToFolder,
+            Self::ExtractDialog,
+            Self::BrowseArchive,
+            Self::TestArchive,
+        ]
+    }
+
+    pub const fn compress_items() -> &'static [Self] {
+        &[
+            Self::CompressDialog,
+            Self::Compress7z,
+            Self::CompressZip,
+            Self::CompressTarGz,
+            Self::CompressEncrypted,
+        ]
+    }
+
+    pub const fn extract_items() -> &'static [Self] {
+        &[
+            Self::SmartExtract,
+            Self::ExtractToFolder,
+            Self::ExtractDialog,
+            Self::BrowseArchive,
+            Self::TestArchive,
+        ]
+    }
+
+    pub const fn default_enabled() -> &'static [Self] {
+        &[
+            Self::CompressDialog,
+            Self::Compress7z,
+            Self::CompressZip,
+            Self::CompressEncrypted,
+            Self::SmartExtract,
+            Self::ExtractToFolder,
+            Self::ExtractDialog,
+            Self::BrowseArchive,
+        ]
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::CompressDialog => "compress_dialog",
+            Self::Compress7z => "compress_7z",
+            Self::CompressZip => "compress_zip",
+            Self::CompressTarGz => "compress_tar_gz",
+            Self::CompressEncrypted => "compress_encrypted",
+            Self::SmartExtract => "smart_extract",
+            Self::ExtractToFolder => "extract_to_folder",
+            Self::ExtractDialog => "extract_dialog",
+            Self::BrowseArchive => "browse_archive",
+            Self::TestArchive => "test_archive",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "compress_dialog" => Some(Self::CompressDialog),
+            "compress_7z" => Some(Self::Compress7z),
+            "compress_zip" => Some(Self::CompressZip),
+            "compress_tar_gz" => Some(Self::CompressTarGz),
+            "compress_encrypted" => Some(Self::CompressEncrypted),
+            "smart_extract" => Some(Self::SmartExtract),
+            "extract_to_folder" => Some(Self::ExtractToFolder),
+            "extract_dialog" => Some(Self::ExtractDialog),
+            "browse_archive" => Some(Self::BrowseArchive),
+            "test_archive" => Some(Self::TestArchive),
+            _ => None,
+        }
+    }
+
+    pub const fn group(self) -> FinderMenuGroup {
+        match self {
+            Self::CompressDialog
+            | Self::Compress7z
+            | Self::CompressZip
+            | Self::CompressTarGz
+            | Self::CompressEncrypted => FinderMenuGroup::Compress,
+            Self::SmartExtract
+            | Self::ExtractToFolder
+            | Self::ExtractDialog
+            | Self::BrowseArchive
+            | Self::TestArchive => FinderMenuGroup::Extract,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CompressDialog => "压缩为…",
+            Self::Compress7z => "快速压缩为 .7z",
+            Self::CompressZip => "快速压缩为 .zip",
+            Self::CompressTarGz => "快速压缩为 .tar.gz",
+            Self::CompressEncrypted => "加密压缩…",
+            Self::SmartExtract => "智能解压到当前位置",
+            Self::ExtractToFolder => "解压到同名文件夹",
+            Self::ExtractDialog => "解压到…",
+            Self::BrowseArchive => "用 MyZip 浏览",
+            Self::TestArchive => "测试压缩包完整性",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CompressDialog => "打开新建压缩包弹窗，自定义格式、级别与加密",
+            Self::Compress7z => "直接将所选项目打包为 .7z 文件",
+            Self::CompressZip => "直接将所选项目打包为通用 .zip 文件",
+            Self::CompressTarGz => "直接将所选项目打包为 .tar.gz 归档",
+            Self::CompressEncrypted => "打开新建弹窗并聚焦密码框，使用 AES-256 加密",
+            Self::SmartExtract => "单文件夹直接解压，多项目自动新建目录避免套娃",
+            Self::ExtractToFolder => "始终创建以压缩包命名的子文件夹并解压",
+            Self::ExtractDialog => "打开解压设置弹窗，自定义目标目录与冲突策略",
+            Self::BrowseArchive => "在 MyZip 主窗口中预览与管理压缩包内容",
+            Self::TestArchive => "快速校验压缩包数据与 CRC 完整性",
+        }
+    }
+}
+
+/// User-selected items displayed inside Finder's "MyZip ▸" right-click submenu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FinderMenuConfig {
+    pub enabled: Vec<FinderMenuItemId>,
+}
+
+impl Default for FinderMenuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: FinderMenuItemId::default_enabled().to_vec(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FinderExtensionConfigPayload<'a> {
+    version: u32,
+    enabled: Vec<&'a str>,
+}
+
+impl FinderMenuConfig {
+    pub fn is_enabled(&self, id: FinderMenuItemId) -> bool {
+        self.enabled.contains(&id)
+    }
+
+    pub fn toggle(&mut self, id: FinderMenuItemId) {
+        if let Some(pos) = self.enabled.iter().position(|x| *x == id) {
+            self.enabled.remove(pos);
+        } else {
+            self.enabled.push(id);
+            self.normalize_order();
+        }
+    }
+
+    pub fn set_all(&mut self, enable: bool) {
+        if enable {
+            self.enabled = FinderMenuItemId::all().to_vec();
+        } else {
+            self.enabled.clear();
+        }
+    }
+
+    pub fn reset_defaults(&mut self) {
+        self.enabled = FinderMenuItemId::default_enabled().to_vec();
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.enabled.len()
+    }
+
+    fn normalize_order(&mut self) {
+        let mut ordered = Vec::with_capacity(self.enabled.len());
+        for item in FinderMenuItemId::all() {
+            if self.enabled.contains(item) {
+                ordered.push(*item);
+            }
+        }
+        self.enabled = ordered;
+    }
+
+    /// Path readable by the sandboxed `com.myzip.app.FinderSync` extension.
+    pub fn extension_config_path() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Containers")
+            .join(FINDER_EXTENSION_BUNDLE_ID)
+            .join("Data")
+            .join("Library")
+            .join("Application Support")
+            .join("MyZip")
+            .join("finder_menu.json")
+    }
+
+    /// Persist `finder_menu.json` into the Finder Sync Extension's container directory
+    /// so right-click menu edits take effect immediately in Finder.
+    pub fn sync_to_extension(&self) {
+        let path = Self::extension_config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = FinderExtensionConfigPayload {
+            version: 1,
+            enabled: FinderMenuItemId::all()
+                .iter()
+                .filter(|id| self.is_enabled(**id))
+                .map(|id| id.id())
+                .collect(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+/// Registration/enablement state of `MyZipFinderSync.appex` detected via `pluginkit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinderExtensionState {
+    Enabled,
+    Disabled,
+    NotRegistered,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinderExtensionStatus {
+    pub state: FinderExtensionState,
+    pub detail: String,
+}
+
+impl Default for FinderExtensionStatus {
+    fn default() -> Self {
+        Self {
+            state: FinderExtensionState::Unknown,
+            detail: "尚未检测访达扩展状态".to_string(),
+        }
+    }
+}
+
+impl FinderExtensionStatus {
+    pub fn detect() -> Self {
+        let output = std::process::Command::new("/usr/bin/pluginkit")
+            .args(["-m", "-v", "-i", FINDER_EXTENSION_BUNDLE_ID])
+            .output();
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                Self::parse_pluginkit_output(&stdout)
+            }
+            Err(e) => Self {
+                state: FinderExtensionState::Unknown,
+                detail: format!("无法查询扩展状态：{e}"),
+            },
+        }
+    }
+
+    pub fn parse_pluginkit_output(stdout: &str) -> Self {
+        let mut saw_enabled = false;
+        let mut saw_disabled = false;
+        let mut saw_entry = false;
+        for line in stdout.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.contains(FINDER_EXTENSION_BUNDLE_ID) {
+                continue;
+            }
+            saw_entry = true;
+            if trimmed.starts_with('+') {
+                saw_enabled = true;
+            } else if trimmed.starts_with('-') {
+                saw_disabled = true;
+            }
+        }
+        if saw_enabled {
+            Self {
+                state: FinderExtensionState::Enabled,
+                detail: "访达扩展已启用，右键点击文件/文件夹即可看到「MyZip ▸」菜单。".to_string(),
+            }
+        } else if saw_disabled || saw_entry {
+            Self {
+                state: FinderExtensionState::Disabled,
+                detail: "访达扩展已注册但尚未启用，点击「启用扩展」或在系统设置中勾选开启。"
+                    .to_string(),
+            }
+        } else {
+            Self {
+                state: FinderExtensionState::NotRegistered,
+                detail: "未检测到已注册的访达扩展（请通过 MyZip.app 启动，或点击「启用扩展」注册）。"
+                    .to_string(),
+            }
+        }
+    }
+}
+
+/// Action dispatched into MyZip from the Finder Sync Extension via `myzip://finder?...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinderActionRequest {
+    pub action: FinderMenuItemId,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Initial launch payload parsed from CLI args or macOS `on_open_urls`.
+#[derive(Debug, Clone)]
+pub enum InitialLaunchEvent {
+    OpenPath(PathBuf),
+    FinderAction(FinderActionRequest),
+}
+
+/// Persistent user preferences saved at `~/Library/Application Support/MyZip/settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPreferences {
+    pub default_extract_mode: ExtractMode,
+    pub default_conflict_policy: ConflictPolicy,
+    /// When `true`, clicking toolbar "智能解压" immediately extracts to the archive's parent directory.
+    /// When `false`, opens the Extract Settings dialog pre-selected to SmartAuto.
+    pub smart_extract_direct: bool,
+    pub reveal_after_extract: bool,
+    pub default_compress_format: ArchiveFormat,
+    pub default_compress_level: CompressionLevel,
+    pub exclude_macos_junk: bool,
+    pub theme_mode: ThemeMode,
+    pub recent_archives: Vec<RecentArchive>,
+    pub finder_menu: FinderMenuConfig,
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            default_extract_mode: ExtractMode::SmartAuto,
+            default_conflict_policy: ConflictPolicy::AutoRename,
+            smart_extract_direct: true,
+            reveal_after_extract: true,
+            default_compress_format: ArchiveFormat::SevenZ,
+            default_compress_level: CompressionLevel::Normal,
+            exclude_macos_junk: true,
+            theme_mode: ThemeMode::System,
+            recent_archives: Vec::new(),
+            finder_menu: FinderMenuConfig::default(),
+        }
+    }
+}
+
+impl UserPreferences {
+    pub fn settings_path() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("MyZip")
+            .join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::settings_path();
+        let prefs: Self = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => Self::default(),
+        };
+        prefs.finder_menu.sync_to_extension();
+        prefs
+    }
+
+    pub fn save(&self) {
+        let path = Self::settings_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+        self.finder_menu.sync_to_extension();
+    }
+
+    pub fn record_recent(&mut self, path: &Path, info: &ArchiveInfo) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let size_bytes = if info.physical_size > 0 {
+            info.physical_size
+        } else {
+            fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        };
+        let entry = RecentArchive {
+            path: path.to_path_buf(),
+            format_label: info.format.display_name().to_string(),
+            size_bytes,
+            opened_at_unix: now,
+        };
+        self.recent_archives.retain(|item| item.path != entry.path);
+        self.recent_archives.insert(0, entry);
+        self.recent_archives.truncate(MAX_RECENT_ARCHIVES);
+        self.save();
+    }
+}
+
+/// Right-click context menu overlay state for the file table.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub position: Point<Pixels>,
+    /// Archive-relative entry path under cursor, or `None` if clicked on empty space.
+    pub target_path: Option<String>,
+}
+
+/// State of the right-hand Quick Preview drawer.
+#[derive(Debug, Clone, Default)]
+pub enum PreviewPaneState {
+    #[default]
+    Idle,
+    Loading {
+        entry_path: String,
+    },
+    Directory {
+        node: TreeNode,
+    },
+    Encrypted {
+        entry_path: String,
+        node: TreeNode,
+    },
+    Loaded {
+        node: TreeNode,
+        preview: PreviewResult,
+    },
+    TooLargeOrBinary {
+        node: TreeNode,
+        reason: String,
+    },
+    Error {
+        entry_path: String,
+        message: String,
+    },
+}
+
+/// State for an open archive in the main browser view.
+#[derive(Clone)]
+pub struct OpenArchiveState {
+    pub path: PathBuf,
+    pub info: ArchiveInfo,
+    pub entries: Vec<ArchiveEntry>,
+    pub tree: ArchiveTree,
+    /// Session-only in-memory password (never written to disk or logs).
+    pub cached_password: Option<String>,
+    /// Current archive-relative directory (`""` = root).
+    pub current_folder: String,
+    pub nav_back: Vec<String>,
+    pub nav_forward: Vec<String>,
+    /// Expanded folder paths in the left sidebar directory tree.
+    pub expanded_folders: HashSet<String>,
+    /// Selected entry paths in the file table.
+    pub selected_paths: HashSet<String>,
+    /// Anchor path for Shift+Click range selection.
+    pub selection_anchor: Option<String>,
+    /// Focused row path for keyboard navigation.
+    pub focused_path: Option<String>,
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+    pub view_mode: BrowseViewMode,
+    pub search_query: String,
+    pub sidebar_visible: bool,
+    pub preview_visible: bool,
+    pub preview_state: PreviewPaneState,
+    pub context_menu: Option<ContextMenuState>,
+}
+
+impl OpenArchiveState {
+    pub fn from_listing(
+        path: PathBuf,
+        listing: ArchiveListing,
+        cached_password: Option<String>,
+    ) -> Self {
+        let tree = ArchiveTree::from_entries(&listing.entries);
+        // Auto-expand top-level folders in the sidebar for immediate visibility.
+        let mut expanded_folders = HashSet::new();
+        for node in tree.top_level_nodes() {
+            if node.is_dir {
+                expanded_folders.insert(node.path.clone());
+            }
+        }
+        Self {
+            path,
+            info: listing.info,
+            entries: listing.entries,
+            tree,
+            cached_password,
+            current_folder: String::new(),
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            expanded_folders,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            focused_path: None,
+            sort_column: SortColumn::Name,
+            sort_direction: SortDirection::Ascending,
+            view_mode: BrowseViewMode::Tree,
+            search_query: String::new(),
+            sidebar_visible: true,
+            preview_visible: false,
+            preview_state: PreviewPaneState::Idle,
+            context_menu: None,
+        }
+    }
+
+    pub fn archive_file_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string()
+    }
+
+    pub fn can_modify_in_place(&self) -> bool {
+        self.info.format.supports_in_place_modify()
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        !self.current_folder.is_empty()
+    }
+
+    /// Returns the ordered rows currently displayed in the main file table.
+    pub fn visible_rows(&self) -> Vec<&TreeNode> {
+        let query = self.search_query.trim();
+        if !query.is_empty() {
+            self.tree
+                .search(query, self.sort_column, self.sort_direction)
+        } else {
+            match self.view_mode {
+                BrowseViewMode::Tree => self.tree.list_children_sorted(
+                    &self.current_folder,
+                    self.sort_column,
+                    self.sort_direction,
+                    true,
+                ),
+                BrowseViewMode::Flat => {
+                    self.tree
+                        .all_entries_flat(self.sort_column, self.sort_direction, true)
+                }
+            }
+        }
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected_paths.len()
+    }
+
+    pub fn selected_total_size(&self) -> u64 {
+        self.selected_paths
+            .iter()
+            .filter_map(|p| self.tree.node(p))
+            .map(|n| n.total_size)
+            .sum()
+    }
+
+    pub fn selected_paths_sorted(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.selected_paths.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn primary_selected_path(&self) -> Option<String> {
+        if let Some(ref focused) = self.focused_path
+            && self.selected_paths.contains(focused)
+        {
+            return Some(focused.clone());
+        }
+        self.selected_paths.iter().next().cloned()
+    }
+}
+
+/// Split volume presets in the Compress dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SplitVolumePreset {
+    #[default]
+    None,
+    Mb10,
+    Mb100,
+    Mb700,
+    Gb4,
+    Custom,
+}
+
+impl SplitVolumePreset {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::None,
+            Self::Mb10,
+            Self::Mb100,
+            Self::Mb700,
+            Self::Gb4,
+            Self::Custom,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不分卷",
+            Self::Mb10 => "10 MB",
+            Self::Mb100 => "100 MB",
+            Self::Mb700 => "700 MB (CD)",
+            Self::Gb4 => "4 GB (FAT32)",
+            Self::Custom => "自定义…",
+        }
+    }
+
+    pub fn to_7z_value(self, custom: &str) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Mb10 => Some("10m".to_string()),
+            Self::Mb100 => Some("100m".to_string()),
+            Self::Mb700 => Some("700m".to_string()),
+            Self::Gb4 => Some("4g".to_string()),
+            Self::Custom => {
+                let trimmed = custom.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        }
+    }
+}
+
+/// State for the Extract / Smart Extract modal dialog.
+#[derive(Clone)]
+pub struct ExtractDialogState {
+    pub archive_path: PathBuf,
+    pub archive_name: String,
+    pub entries: Vec<ArchiveEntry>,
+    pub destination: String,
+    pub mode: ExtractMode,
+    pub conflict_policy: ConflictPolicy,
+    pub selected_only: bool,
+    pub selected_paths: Vec<String>,
+    pub total_entry_count: usize,
+    pub password: String,
+    pub show_password: bool,
+    pub needs_password: bool,
+    pub reveal_in_finder: bool,
+    pub exclude_macos_junk: bool,
+    pub error_message: Option<String>,
+}
+
+impl ExtractDialogState {
+    /// Live Bandizip Smart Extract path preview for the dialog banner.
+    pub fn preview_decision(&self) -> myzip_core::SmartExtractDecision {
+        let dest = PathBuf::from(expand_tilde(&self.destination));
+        analyze_smart_extract(&self.archive_path, &self.entries, &dest, self.mode)
+    }
+}
+
+/// State for the Create New Archive modal dialog.
+#[derive(Clone)]
+pub struct CompressDialogState {
+    pub sources: Vec<PathBuf>,
+    pub output_dir: String,
+    pub output_name: String,
+    pub format: ArchiveFormat,
+    pub level: CompressionLevel,
+    pub password: String,
+    pub password_confirm: String,
+    pub show_password: bool,
+    pub encrypt_headers: bool,
+    pub split_preset: SplitVolumePreset,
+    pub custom_split: String,
+    pub exclude_macos_junk: bool,
+    pub solid: bool,
+    pub error_message: Option<String>,
+}
+
+impl CompressDialogState {
+    pub fn new(initial_sources: Vec<PathBuf>, prefs: &UserPreferences) -> Self {
+        let output_dir = initial_sources
+            .first()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(default_downloads_dir);
+
+        let base_stem = if initial_sources.len() == 1 {
+            initial_sources[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Archive")
+                .to_string()
+        } else {
+            "Archive".to_string()
+        };
+
+        let format = prefs.default_compress_format.clone();
+        let output_name = format!("{}.{}", base_stem, format.extension());
+
+        Self {
+            sources: initial_sources,
+            output_dir,
+            output_name,
+            format,
+            level: prefs.default_compress_level,
+            password: String::new(),
+            password_confirm: String::new(),
+            show_password: false,
+            encrypt_headers: true,
+            split_preset: SplitVolumePreset::None,
+            custom_split: String::new(),
+            exclude_macos_junk: prefs.exclude_macos_junk,
+            solid: true,
+            error_message: None,
+        }
+    }
+
+    /// Update the output filename extension when the format changes.
+    pub fn apply_format(&mut self, new_format: ArchiveFormat) {
+        let current_path = PathBuf::from(&self.output_name);
+        let stem = archive_stem(&current_path);
+        let stem = if stem.is_empty() {
+            "Archive".to_string()
+        } else {
+            stem
+        };
+        self.output_name = format!("{}.{}", stem, new_format.extension());
+        self.format = new_format;
+    }
+
+    pub fn resolved_output_path(&self) -> PathBuf {
+        let dir = PathBuf::from(expand_tilde(&self.output_dir));
+        let name = self.output_name.trim();
+        let file_name = if name.is_empty() {
+            format!("Archive.{}", self.format.extension())
+        } else {
+            name.to_string()
+        };
+        dir.join(file_name)
+    }
+
+    pub fn passwords_mismatch(&self) -> bool {
+        !self.password.is_empty() && self.password != self.password_confirm
+    }
+}
+
+/// Operation waiting on a password from `PasswordDialogState`.
+#[derive(Debug, Clone)]
+pub enum PasswordPurpose {
+    OpenArchive(PathBuf),
+    ExtractArchive {
+        archive_path: PathBuf,
+        options: ExtractOptions,
+        reveal_in_finder: bool,
+    },
+    TestArchive(PathBuf),
+    PreviewEntry {
+        archive_path: PathBuf,
+        entry_path: String,
+    },
+    OpenEntryExternal {
+        archive_path: PathBuf,
+        entry_path: String,
+    },
+    AddEntries {
+        archive_path: PathBuf,
+        sources: Vec<PathBuf>,
+    },
+    DeleteEntries {
+        archive_path: PathBuf,
+        entry_paths: Vec<String>,
+    },
+}
+
+/// State for the Password Prompt modal dialog.
+#[derive(Clone)]
+pub struct PasswordDialogState {
+    pub purpose: PasswordPurpose,
+    pub archive_name: String,
+    pub subtitle: String,
+    pub password: String,
+    pub show_password: bool,
+    pub error_message: Option<String>,
+}
+
+/// State for the real-time Progress Sheet overlay.
+#[derive(Debug, Clone)]
+pub struct ProgressSheetState {
+    pub title: String,
+    pub is_smart_extract: bool,
+    pub phase: Option<ProgressPhase>,
+    pub percent: f32,
+    pub indeterminate: bool,
+    pub current_file: Option<String>,
+    pub processed_items: Option<u64>,
+    pub started_at: Instant,
+    pub cancelling: bool,
+    pub cancel_token: CancelToken,
+}
+
+/// Display mode of `info_dialog.rs`.
+#[derive(Debug, Clone)]
+pub enum InfoDialogMode {
+    ArchiveProperties,
+    TestResult {
+        result: TestResult,
+        elapsed: Duration,
+    },
+}
+
+/// Active tab inside the Preferences dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Compression,
+    FinderMenu,
+    Appearance,
+}
+
+impl SettingsTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "通用与解压",
+            Self::Compression => "压缩默认项",
+            Self::FinderMenu => "右键菜单",
+            Self::Appearance => "外观",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsDialogState {
+    pub active_tab: SettingsTab,
+}
+
+/// Confirmation modal before deleting entries from an archive.
+#[derive(Debug, Clone)]
+pub struct DeleteConfirmState {
+    pub entry_paths: Vec<String>,
+}
+
+/// Currently active modal sheet / dialog (at most one at a time).
+#[derive(Clone)]
+pub enum ActiveModal {
+    Extract(ExtractDialogState),
+    Compress(CompressDialogState),
+    Password(PasswordDialogState),
+    Progress(ProgressSheetState),
+    Info(InfoDialogMode),
+    Settings(SettingsDialogState),
+    DeleteConfirm(DeleteConfirmState),
+    About,
+}
+
+/// Semantic severity for bottom-right Toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotification {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub message: String,
+    pub reveal_path: Option<PathBuf>,
+}
+
+/// Drag-and-drop overlay feedback state.
+#[derive(Debug, Clone)]
+pub struct DragHoverState {
+    pub paths: Vec<PathBuf>,
+    pub will_open_archive: bool,
+}
+
+// ============================================================================
+// Formatting & Path Utilities (shared by all views)
+// ============================================================================
+
+/// Human-readable byte formatter (`0 B`, `428 KB`, `1.24 MB`, `2.50 GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else if b < TB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
+    }
+}
+
+/// Format compression ratio (`packed / uncompressed`) as percentage string (`32%` or `—`).
+pub fn format_ratio(ratio: Option<f64>) -> String {
+    match ratio {
+        Some(r) if r.is_finite() && r >= 0.0 => format!("{}%", (r * 100.0).round() as u64),
+        _ => "—".to_string(),
+    }
+}
+
+/// Format elapsed task duration as `MM:SS`.
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let mins = secs / 60;
+    let rem = secs % 60;
+    format!("{mins:02}:{rem:02}")
+}
+
+/// Format Unix timestamp into Simplified Chinese relative time (`今天 14:20`, `昨天`, `2026-03-15`).
+pub fn format_relative_time(unix_ts: i64) -> String {
+    let Some(dt): Option<DateTime<Local>> = Local.timestamp_opt(unix_ts, 0).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    let today = now.date_naive();
+    let date = dt.date_naive();
+    if date == today {
+        format!("今天 {}", dt.format("%H:%M"))
+    } else if today.signed_duration_since(date).num_days() == 1 {
+        format!("昨天 {}", dt.format("%H:%M"))
+    } else {
+        dt.format("%Y-%m-%d").to_string()
+    }
+}
+
+/// Replace leading `$HOME` prefix with `~` for crisp macOS path display.
+pub fn shorten_home_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = raw.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~{rest}");
+    }
+    raw.into_owned()
+}
+
+/// Expand leading `~/` to `$HOME/`.
+pub fn expand_tilde(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Ok(home) = std::env::var("HOME") {
+        if trimmed == "~" {
+            return home;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return format!("{home}/{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn default_downloads_dir() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let downloads = PathBuf::from(&home).join("Downloads");
+    if downloads.exists() {
+        downloads.to_string_lossy().to_string()
+    } else {
+        home
+    }
+}
+
+/// Returns `true` if the path's extension matches a known archive format supported by MyZip.
+pub fn is_known_archive_path(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    !matches!(ArchiveFormat::from_path(path), ArchiveFormat::Unknown(_))
+}
+
+/// Map `myzip_core::ArchiveError` into concise Simplified Chinese copy per `docs/bandizip-mac-spec.md` §6.3.
+pub fn friendly_error_message(err: &ArchiveError) -> String {
+    match err {
+        ArchiveError::EncryptedHeaderNeedsPassword => {
+            "该压缩包已加密文件名，请输入密码以查看内容。".to_string()
+        }
+        ArchiveError::WrongPassword => "密码错误，请核对后重新输入。".to_string(),
+        ArchiveError::Cancelled => "操作已取消，临时文件已清理。".to_string(),
+        ArchiveError::UnsafePath { path, .. } => {
+            format!("安全拦截：压缩包包含非法路径穿越条目（{path}），已拒绝解压以保护系统文件。")
+        }
+        ArchiveError::CorruptedArchive(detail) => {
+            if detail.is_empty() {
+                "压缩包数据损坏或格式不受支持，无法完成操作。".to_string()
+            } else {
+                format!("压缩包数据损坏或格式不受支持：{detail}")
+            }
+        }
+        ArchiveError::UnsupportedFormat(detail) => {
+            if detail.is_empty() {
+                "暂不支持对该格式执行此操作（例如 RAR 仅支持浏览与解压）。".to_string()
+            } else {
+                format!("暂不支持该格式操作：{detail}")
+            }
+        }
+        ArchiveError::EngineNotFound(_) => {
+            "压缩组件不可用，请检查应用完整性。".to_string()
+        }
+        ArchiveError::EntryTooLarge { size, max_bytes, .. } => {
+            format!(
+                "文件体积为 {}，超过快速预览上限（{}），请单独解压后查看。",
+                format_bytes(*size),
+                format_bytes(*max_bytes)
+            )
+        }
+        ArchiveError::InvalidInput(msg) => msg.clone(),
+        ArchiveError::CommandFailed { message, .. } => {
+            if message.is_empty() {
+                "操作执行失败，请检查压缩包状态与磁盘权限。".to_string()
+            } else {
+                format!("操作未能完成：{message}")
+            }
+        }
+        ArchiveError::Io(e) => {
+            format!("文件读写失败，请确认目标磁盘空间充足且具有写入权限（{e}）。")
+        }
+    }
+}
+
+/// Compute human-readable file size sum for a list of source paths (best-effort, non-recursive for folders).
+pub fn estimate_source_size(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() {
+        Some(meta.len())
+    } else {
+        None
+    }
+}
+
+/// Format conflict policy label in Simplified Chinese.
+pub fn conflict_policy_label(policy: ConflictPolicy) -> &'static str {
+    match policy {
+        ConflictPolicy::AutoRename => "自动重命名（保留两者）",
+        ConflictPolicy::Overwrite => "全部覆盖",
+        ConflictPolicy::Skip => "跳过已存在文件",
+    }
+}
+
+/// Format extract mode label in Simplified Chinese.
+pub fn extract_mode_label(mode: ExtractMode) -> &'static str {
+    match mode {
+        ExtractMode::SmartAuto => "智能解压（推荐）",
+        ExtractMode::AlwaysCreateFolder => "总是新建文件夹",
+        ExtractMode::Direct => "直接解压到当前目录",
+    }
+}
+
+impl fmt::Debug for OpenArchiveState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenArchiveState")
+            .field("path", &self.path)
+            .field("current_folder", &self.current_folder)
+            .field(
+                "cached_password",
+                &self.cached_password.as_ref().map(|_| "***"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ExtractDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractDialogState")
+            .field("archive_path", &self.archive_path)
+            .field("destination", &self.destination)
+            .field("mode", &self.mode)
+            .field("password", &if self.password.is_empty() { "" } else { "***" })
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CompressDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompressDialogState")
+            .field("sources_len", &self.sources.len())
+            .field("output_dir", &self.output_dir)
+            .field("output_name", &self.output_name)
+            .field("format", &self.format)
+            .field("password", &if self.password.is_empty() { "" } else { "***" })
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PasswordDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordDialogState")
+            .field("archive_name", &self.archive_name)
+            .field("password", &if self.password.is_empty() { "" } else { "***" })
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build a unique temporary directory under `/tmp/myzip-open/<stem>-<unique>/`
+/// for double-click external opening of an archived file.
+pub fn build_temp_open_dir(archive_path: &Path) -> PathBuf {
+    static NEXT_OPEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let raw_stem = archive_stem(archive_path);
+    let sanitized: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let stem = sanitized.trim_matches('.');
+    let stem = if stem.is_empty() { "archive" } else { stem };
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = NEXT_OPEN_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    PathBuf::from("/tmp")
+        .join("myzip-open")
+        .join(format!("{stem}-{pid}-{nanos}-{seq}"))
+}
+
+/// Validate that a single extracted file exists as a regular (non-symlink) file
+/// strictly inside `dest_dir` (canonicalizing both sides to handle macOS `/tmp` -> `/private/tmp`).
+pub fn validate_extracted_open_file(
+    dest_dir: &Path,
+    expected_file_name: &str,
+) -> Result<PathBuf, String> {
+    if expected_file_name.is_empty()
+        || expected_file_name.contains('/')
+        || expected_file_name.contains('\\')
+    {
+        return Err("非法的文件名，已拒绝外部打开。".to_string());
+    }
+    let name_path = Path::new(expected_file_name);
+    let mut comps = name_path.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err("非法的文件名，已拒绝外部打开。".to_string()),
+    }
+
+    let canon_dir = dest_dir
+        .canonicalize()
+        .map_err(|e| format!("无法定位临时解压目录：{e}"))?;
+
+    let direct_candidate = dest_dir.join(expected_file_name);
+    let candidate = if fs::symlink_metadata(&direct_candidate).is_ok() {
+        direct_candidate
+    } else {
+        // Fallback for APFS Unicode normalization differences: find the single entry in dest_dir.
+        let mut found = None;
+        let entries = fs::read_dir(dest_dir)
+            .map_err(|e| format!("无法读取临时解压目录：{e}"))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if found.is_some() {
+                return Err("临时目录包含多个解压结果，无法安全确定目标文件。".to_string());
+            }
+            found = Some(p);
+        }
+        found.ok_or_else(|| format!("未找到已解压的目标文件：{expected_file_name}"))?
+    };
+
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("无法校验已解压文件：{e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("安全拦截：解压结果不是普通文件（检测到符号链接或目录），已拒绝外部打开。".to_string());
+    }
+
+    let canon_file = candidate
+        .canonicalize()
+        .map_err(|e| format!("无法解析已解压文件路径：{e}"))?;
+    if !canon_file.starts_with(&canon_dir) || canon_file == canon_dir {
+        return Err("安全拦截：解压文件路径越界，已拒绝外部打开。".to_string());
+    }
+
+    Ok(canon_file)
+}
+
+/// Parse a `myzip://finder?action=<id>&path=<encoded>...` custom URL into a `FinderActionRequest`.
+pub fn parse_finder_url(raw: &str) -> Option<FinderActionRequest> {
+    let rest = raw.strip_prefix("myzip://")?;
+    let (authority_and_path, query) = rest.split_once('?')?;
+    let host = authority_and_path.split('/').next().unwrap_or_default();
+    if !host.eq_ignore_ascii_case("finder") {
+        return None;
+    }
+
+    let mut action: Option<FinderMenuItemId> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => continue,
+        };
+        let decoded = percent_decode_query(v);
+        match k {
+            "action" => {
+                action = FinderMenuItemId::from_id(&decoded);
+            }
+            "path" if !decoded.is_empty() => {
+                paths.push(PathBuf::from(decoded));
+            }
+            _ => {}
+        }
+    }
+
+    Some(FinderActionRequest {
+        action: action?,
+        paths,
+    })
+}
+
+/// Percent-decode a URL path or query component (preserving `+` literally so filenames with `+` don't break).
+pub fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Choose a non-colliding output archive path in `dir` (`stem.ext`, then `stem (2).ext`, etc.).
+pub fn unique_archive_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = if stem.trim().is_empty() {
+        "Archive"
+    } else {
+        stem.trim()
+    };
+    let first = dir.join(format!("{base}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000u32 {
+        let candidate = dir.join(format!("{base} ({n}).{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{base}-new.{ext}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_finder_url_handles_multiple_utf8_paths() {
+        let url = "myzip://finder?action=compress_7z&path=%2FUsers%2Ftest%2F%E6%96%87%E6%A1%A3%2Fa%2Bb.txt&path=%2FUsers%2Ftest%2Fmy%20folder";
+        let req = parse_finder_url(url).expect("should parse valid finder url");
+        assert_eq!(req.action, FinderMenuItemId::Compress7z);
+        assert_eq!(
+            req.paths,
+            vec![
+                PathBuf::from("/Users/test/文档/a+b.txt"),
+                PathBuf::from("/Users/test/my folder"),
+            ]
+        );
+        assert!(parse_finder_url("myzip://other?action=compress_7z").is_none());
+        assert!(parse_finder_url("myzip://finder?action=unknown_action").is_none());
+    }
+
+    #[test]
+    fn pluginkit_status_parser_distinguishes_states() {
+        let enabled = "+    com.myzip.app.FinderSync(1)\tUUID\t/path/MyZipFinderSync.appex\n";
+        assert_eq!(
+            FinderExtensionStatus::parse_pluginkit_output(enabled).state,
+            FinderExtensionState::Enabled
+        );
+        let disabled = "-    com.myzip.app.FinderSync(1)\tUUID\t/path/MyZipFinderSync.appex\n";
+        assert_eq!(
+            FinderExtensionStatus::parse_pluginkit_output(disabled).state,
+            FinderExtensionState::Disabled
+        );
+        assert_eq!(
+            FinderExtensionStatus::parse_pluginkit_output("").state,
+            FinderExtensionState::NotRegistered
+        );
+    }
+
+    #[test]
+    fn unique_archive_output_path_avoids_overwriting() {
+        let dir = build_temp_open_dir(Path::new("unique_out_test"));
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = unique_archive_output_path(&dir, "demo", "7z");
+        assert_eq!(p1, dir.join("demo.7z"));
+        fs::write(&p1, b"x").unwrap();
+        let p2 = unique_archive_output_path(&dir, "demo", "7z");
+        assert_eq!(p2, dir.join("demo (2).7z"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_open_dir_is_under_tmp_sanitized_and_unique() {
+        let p1 = build_temp_open_dir(Path::new("/Users/test/../../weird name/demo.tar.gz"));
+        let p2 = build_temp_open_dir(Path::new("/Users/test/../../weird name/demo.tar.gz"));
+
+        assert!(p1.starts_with(Path::new("/tmp/myzip-open")));
+        assert!(p2.starts_with(Path::new("/tmp/myzip-open")));
+        assert_ne!(p1, p2);
+        let dir_name = p1.file_name().unwrap().to_str().unwrap();
+        assert!(dir_name.starts_with("demo-"));
+        assert!(!dir_name.contains(".."));
+    }
+
+    #[test]
+    fn validate_extracted_open_file_accepts_regular_file() {
+        let dir = build_temp_open_dir(Path::new("unit_test_ok.zip"));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("hello.txt");
+        fs::write(&target, b"hello myzip").unwrap();
+
+        let validated = validate_extracted_open_file(&dir, "hello.txt").unwrap();
+        let canon_dir = dir.canonicalize().unwrap();
+        assert!(validated.starts_with(&canon_dir));
+        assert_eq!(validated.file_name().unwrap(), "hello.txt");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_extracted_open_file_rejects_symlink_and_bad_names() {
+        let dir = build_temp_open_dir(Path::new("unit_test_bad.zip"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Reject traversal names
+        assert!(validate_extracted_open_file(&dir, "../etc/passwd").is_err());
+        assert!(validate_extracted_open_file(&dir, "sub/file.txt").is_err());
+        assert!(validate_extracted_open_file(&dir, "").is_err());
+
+        // Reject symlink inside dest_dir
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("escape.txt");
+            std::os::unix::fs::symlink("/etc/hosts", &link_path).unwrap();
+            let err = validate_extracted_open_file(&dir, "escape.txt").unwrap_err();
+            assert!(err.contains("符号链接"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

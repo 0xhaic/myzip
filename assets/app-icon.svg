@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- macOS App Icon Base Shadow -->
+    <filter id="iconShadow" x="56" y="68" width="912" height="924" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#1E1404" flood-opacity="0.28"/>
+    </filter>
+    <!-- Pull Tab Shadow -->
+    <filter id="pullShadow" x="392" y="340" width="240" height="390" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#451A03" flood-opacity="0.34"/>
+    </filter>
+    <!-- Warm Bandizip-inspired Amber-Gold Squircle Gradient -->
+    <linearGradient id="bgGrad" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="28%" stop-color="#FBBF24"/>
+      <stop offset="72%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <!-- Top Specular Gloss -->
+    <linearGradient id="topHighlight" x1="512" y1="100" x2="512" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <!-- Inner Archive Sheet / Flap -->
+    <linearGradient id="innerCard" x1="512" y1="192" x2="512" y2="852" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#FEF3C7" stop-opacity="0.88"/>
+    </linearGradient>
+    <!-- Zipper Track Dark Slate -->
+    <linearGradient id="trackGrad" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1F2937"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <!-- Brushed Silver Metallic Slider -->
+    <linearGradient id="metalGrad" x1="440" y1="350" x2="584" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#E5E7EB"/>
+      <stop offset="82%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <!-- Metallic Tooth -->
+    <linearGradient id="toothGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <!-- Accent Blue Micro Badge on Pull Tab -->
+    <linearGradient id="blueAccent" x1="484" y1="538" x2="540" y2="612" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <!-- Clip to macOS Squircle -->
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="186"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main macOS Squircle Base -->
+  <g filter="url(#iconShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bgGrad)"/>
+  </g>
+
+  <g clip-path="url(#squircleClip)">
+    <!-- Subtle Inner Package Layered Panels (Left & Right) -->
+    <rect x="164" y="196" width="696" height="644" rx="92" fill="url(#innerCard)"/>
+    <!-- Subtle Warm Shadow Underneath Inner Card -->
+    <rect x="164" y="196" width="696" height="644" rx="92" stroke="#D97706" stroke-opacity="0.18" stroke-width="6"/>
+
+    <!-- Minimalist Document/Archive Fold Lines on Left & Right Panels -->
+    <rect x="220" y="280" width="176" height="24" rx="12" fill="#F59E0B" fill-opacity="0.28"/>
+    <rect x="220" y="330" width="128" height="20" rx="10" fill="#F59E0B" fill-opacity="0.20"/>
+    <rect x="220" y="720" width="152" height="20" rx="10" fill="#D97706" fill-opacity="0.18"/>
+
+    <rect x="628" y="280" width="176" height="24" rx="12" fill="#F59E0B" fill-opacity="0.28"/>
+    <rect x="676" y="330" width="128" height="20" rx="10" fill="#F59E0B" fill-opacity="0.20"/>
+    <rect x="652" y="720" width="152" height="20" rx="10" fill="#D97706" fill-opacity="0.18"/>
+
+    <!-- Central Vertical Zipper Track Channel -->
+    <rect x="448" y="100" width="128" height="824" fill="url(#trackGrad)"/>
+    <!-- Track Side Rim Lines -->
+    <line x1="448" y1="100" x2="448" y2="924" stroke="#78350F" stroke-opacity="0.35" stroke-width="6"/>
+    <line x1="576" y1="100" x2="576" y2="924" stroke="#78350F" stroke-opacity="0.35" stroke-width="6"/>
+
+    <!-- Alternating Precision Zipper Teeth (Top to Bottom) -->
+    <!-- Left teeth -->
+    <rect x="462" y="136" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="196" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="256" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="316" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="676" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="736" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="796" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="462" y="856" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+
+    <!-- Right teeth (staggered by 30px) -->
+    <rect x="508" y="166" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="226" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="286" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="346" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="706" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="766" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="826" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+    <rect x="508" y="886" width="54" height="22" rx="7" fill="url(#toothGrad)"/>
+
+    <!-- Sculpted Zipper Slider & Pull Tab -->
+    <g filter="url(#pullShadow)">
+      <!-- Slider Head -->
+      <rect x="434" y="366" width="156" height="128" rx="34" fill="url(#metalGrad)" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="4"/>
+      <!-- Slider Center Bridge -->
+      <rect x="488" y="394" width="48" height="72" rx="18" fill="#1F2937"/>
+      <rect x="498" y="406" width="28" height="48" rx="12" fill="#475569"/>
+
+      <!-- Pull Tab Body -->
+      <path d="M456 462 C456 446 470 434 486 434 H538 C554 434 568 446 568 462 L580 618 C582 652 555 680 521 680 H503 C469 680 442 652 444 618 L456 462 Z" fill="url(#metalGrad)" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="4"/>
+      <!-- Pull Tab Keyhole / Grip Cutout with Blue Accent Ring -->
+      <rect x="484" y="544" width="56" height="86" rx="28" fill="url(#blueAccent)"/>
+      <rect x="494" y="556" width="36" height="62" rx="18" fill="#1E293B"/>
+      <!-- Hinge Rivet -->
+      <circle cx="512" cy="466" r="14" fill="#94A3B8"/>
+      <circle cx="512" cy="464" r="8" fill="#F8FAFC"/>
+    </g>
+
+    <!-- Soft Top Glass Specular Sheen -->
+    <rect x="100" y="100" width="824" height="412" fill="url(#topHighlight)"/>
+
+    <!-- Crisp Inner Rim Border -->
+    <rect x="103" y="103" width="818" height="818" rx="183" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="6"/>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+[package]
+name = "myzip-app"
+version = "0.1.0"
+edition = "2024"
+description = "MyZip — Bandizip-inspired native macOS archive utility built with Rust, GPUI, and 7-Zip"
+
+[dependencies]
+myzip-core = { path = "../myzip-core" }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }

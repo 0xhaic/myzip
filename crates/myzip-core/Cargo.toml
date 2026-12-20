@@ -1,0 +1,11 @@
+[package]
+name = "myzip-core"
+version = "0.1.0"
+edition = "2021"
+description = "7-Zip backed archive engine and core domain library for MyZip on macOS"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+thiserror = "2"

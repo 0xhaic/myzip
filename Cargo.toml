@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/myzip-core",
+    "crates/myzip-app",
+]
+resolver = "2"
