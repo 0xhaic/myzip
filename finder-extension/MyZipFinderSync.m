@@ -165,13 +165,20 @@ typedef struct {
     return valid;
 }
 
+- (nullable NSArray<NSURL *> *)currentSelectedURLs {
+    return [FIFinderSyncController defaultController].selectedItemURLs;
+}
+
+- (nullable NSURL *)currentTargetedURL {
+    return [FIFinderSyncController defaultController].targetedURL;
+}
+
 - (NSArray<NSURL *> *)currentTargetURLs {
-    FIFinderSyncController *controller = [FIFinderSyncController defaultController];
-    NSArray<NSURL *> *selected = [self validFileURLsFromArray:controller.selectedItemURLs];
+    NSArray<NSURL *> *selected = [self validFileURLsFromArray:[self currentSelectedURLs]];
     if (selected.count > 0) {
         return selected;
     }
-    NSURL *targeted = controller.targetedURL;
+    NSURL *targeted = [self currentTargetedURL];
     if (targeted != nil && targeted.isFileURL && targeted.path.length > 0) {
         return @[targeted];
     }
@@ -188,13 +195,44 @@ typedef struct {
     return archives;
 }
 
-#pragma mark - Menu Icons
+- (NSArray<NSURL *> *)targetedCompressURLs {
+    NSURL *targeted = [self currentTargetedURL];
+    if (targeted == nil || !targeted.isFileURL || targeted.path.length == 0) {
+        return @[];
+    }
 
-- (nullable NSImage *)menuAppIcon {
-    NSBundle *bundle = [NSBundle bundleForClass:[self class]];
-    NSImage *icon = [bundle imageForResource:@"MyZipMenuIcon"];
+    NSNumber *isDirectory = nil;
+    BOOL isDir = ([targeted getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil] &&
+                  isDirectory.boolValue);
+    if (!isDir) {
+        return @[targeted];
+    }
+
+    NSArray<NSURL *> *contents = [[NSFileManager defaultManager]
+        contentsOfDirectoryAtURL:targeted
+      includingPropertiesForKeys:nil
+                         options:NSDirectoryEnumerationSkipsHiddenFiles
+                           error:nil];
+    NSArray<NSURL *> *children = [self validFileURLsFromArray:contents];
+    if (children.count == 0) {
+        return @[targeted];
+    }
+    return [children sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+    }];
+}
+
+#pragma mark - Menu & Toolbar Icons
+
+- (nullable NSBundle *)iconResourceBundle {
+    return [NSBundle bundleForClass:[self class]];
+}
+
+- (nullable NSImage *)loadBundleIconNamed:(NSString *)resourceName size:(NSSize)size {
+    NSBundle *bundle = [self iconResourceBundle];
+    NSImage *icon = [bundle imageForResource:resourceName];
     if (icon == nil) {
-        NSURL *iconURL = [bundle URLForResource:@"MyZipMenuIcon" withExtension:@"png"];
+        NSURL *iconURL = [bundle URLForResource:resourceName withExtension:@"png"];
         if (iconURL != nil) {
             icon = [[NSImage alloc] initWithContentsOfURL:iconURL];
         }
@@ -204,9 +242,13 @@ typedef struct {
     }
 
     NSImage *sized = [icon copy];
-    sized.size = NSMakeSize(16.0, 16.0);
+    sized.size = size;
     sized.template = NO;
     return sized;
+}
+
+- (nullable NSImage *)menuAppIcon {
+    return [self loadBundleIconNamed:@"MyZipMenuIcon" size:NSMakeSize(16.0, 16.0)];
 }
 
 - (nullable NSImage *)symbolImageNamed:(NSString *)symbolName accessibilityDescription:(NSString *)description {
@@ -217,6 +259,32 @@ typedef struct {
                                accessibilityDescription:description];
     image.template = YES;
     return image;
+}
+
+#pragma mark - Toolbar Support
+
+- (NSString *)toolbarItemName {
+    return @"MyZip";
+}
+
+- (NSImage *)toolbarItemImage {
+    NSImage *icon = [self loadBundleIconNamed:@"MyZipToolbarIcon" size:NSMakeSize(20.0, 20.0)];
+    if (icon != nil) {
+        return icon;
+    }
+    NSImage *fallback = [NSImage imageWithSystemSymbolName:@"archivebox"
+                                 accessibilityDescription:@"MyZip"];
+    if (fallback != nil) {
+        NSImage *sized = [fallback copy];
+        sized.size = NSMakeSize(20.0, 20.0);
+        sized.template = NO;
+        return sized;
+    }
+    return [[NSImage alloc] initWithSize:NSMakeSize(20.0, 20.0)];
+}
+
+- (NSString *)toolbarItemToolTip {
+    return @"MyZip 压缩与解压";
 }
 
 #pragma mark - FIFinderSync Menu
@@ -230,7 +298,90 @@ typedef struct {
     return item;
 }
 
+- (NSUInteger)addEnabledCompressItemsToMenu:(NSMenu *)menu enabledIDs:(NSSet<NSString *> *)enabledIDs {
+    const MyZipMenuActionSpec compressSpecs[] = {
+        { @"compress_dialog",    @"压缩为…",           @"archivebox", @selector(actionCompressDialog:) },
+        { @"compress_7z",        @"快速压缩为 .7z",     @"doc.zipper", @selector(actionCompress7z:) },
+        { @"compress_zip",       @"快速压缩为 .zip",    @"doc.zipper", @selector(actionCompressZip:) },
+        { @"compress_tar_gz",    @"快速压缩为 .tar.gz", @"doc.zipper", @selector(actionCompressTarGz:) },
+        { @"compress_encrypted", @"加密压缩…",          @"lock.doc",   @selector(actionCompressEncrypted:) },
+    };
+    const size_t compressSpecCount = sizeof(compressSpecs) / sizeof(compressSpecs[0]);
+
+    NSUInteger addedCount = 0;
+    for (size_t i = 0; i < compressSpecCount; i++) {
+        if ([enabledIDs containsObject:compressSpecs[i].actionId]) {
+            [menu addItem:[self makeMenuItemForSpec:compressSpecs[i]]];
+            addedCount++;
+        }
+    }
+    return addedCount;
+}
+
+- (NSUInteger)addEnabledArchiveItemsToMenu:(NSMenu *)menu
+                         afterCompressCount:(NSUInteger)compressItemCount
+                                enabledIDs:(NSSet<NSString *> *)enabledIDs {
+    const MyZipMenuActionSpec archiveSpecs[] = {
+        { @"smart_extract",     @"智能解压到当前位置", @"bolt.fill",         @selector(actionSmartExtract:) },
+        { @"extract_to_folder", @"解压到同名文件夹",   @"folder.badge.plus", @selector(actionExtractToFolder:) },
+        { @"extract_dialog",    @"解压到…",           @"arrow.up.bin",      @selector(actionExtractDialog:) },
+        { @"browse_archive",    @"用 MyZip 浏览",     @"eye",               @selector(actionBrowseArchive:) },
+        { @"test_archive",      @"测试压缩包完整性",   @"checkmark.shield",  @selector(actionTestArchive:) },
+    };
+    const size_t archiveSpecCount = sizeof(archiveSpecs) / sizeof(archiveSpecs[0]);
+
+    NSMutableArray<NSMenuItem *> *archiveItems = [NSMutableArray array];
+    for (size_t i = 0; i < archiveSpecCount; i++) {
+        if ([enabledIDs containsObject:archiveSpecs[i].actionId]) {
+            [archiveItems addObject:[self makeMenuItemForSpec:archiveSpecs[i]]];
+        }
+    }
+    if (archiveItems.count == 0) {
+        return 0;
+    }
+
+    if (compressItemCount > 0) {
+        [menu addItem:[NSMenuItem separatorItem]];
+    }
+    for (NSMenuItem *item in archiveItems) {
+        [menu addItem:item];
+    }
+    return archiveItems.count;
+}
+
+- (nullable NSMenu *)menuForToolbarItemWithEnabledIDs:(NSSet<NSString *> *)enabledIDs {
+    NSArray<NSURL *> *selectedURLs = [self validFileURLsFromArray:[self currentSelectedURLs]];
+    NSArray<NSURL *> *archiveURLs = [self filterArchiveURLs:selectedURLs];
+    NSArray<NSURL *> *compressTargets = selectedURLs.count > 0 ? selectedURLs : [self targetedCompressURLs];
+
+    self.lastMenuURLs = compressTargets;
+
+    NSMenu *toolbarMenu = [[NSMenu alloc] initWithTitle:@""];
+    NSUInteger compressItemCount = 0;
+    if (compressTargets.count > 0) {
+        compressItemCount = [self addEnabledCompressItemsToMenu:toolbarMenu enabledIDs:enabledIDs];
+    }
+    if (archiveURLs.count > 0) {
+        [self addEnabledArchiveItemsToMenu:toolbarMenu
+                        afterCompressCount:compressItemCount
+                               enabledIDs:enabledIDs];
+    }
+    if (toolbarMenu.numberOfItems == 0) {
+        return nil;
+    }
+    return toolbarMenu;
+}
+
 - (nullable NSMenu *)menuForMenuKind:(FIMenuKind)menuKind {
+    NSSet<NSString *> *enabledIDs = [self loadEnabledActionIDs];
+    if (enabledIDs.count == 0) {
+        return nil;
+    }
+
+    if (menuKind == FIMenuKindToolbarItemMenu) {
+        return [self menuForToolbarItemWithEnabledIDs:enabledIDs];
+    }
+
     if (menuKind != FIMenuKindContextualMenuForItems &&
         menuKind != FIMenuKindContextualMenuForContainer) {
         return nil;
@@ -242,55 +393,14 @@ typedef struct {
     }
     self.lastMenuURLs = targetURLs;
 
-    NSSet<NSString *> *enabledIDs = [self loadEnabledActionIDs];
-    if (enabledIDs.count == 0) {
-        return nil;
-    }
-
-    const MyZipMenuActionSpec compressSpecs[] = {
-        { @"compress_dialog",    @"压缩为…",           @"archivebox", @selector(actionCompressDialog:) },
-        { @"compress_7z",        @"快速压缩为 .7z",     @"doc.zipper", @selector(actionCompress7z:) },
-        { @"compress_zip",       @"快速压缩为 .zip",    @"doc.zipper", @selector(actionCompressZip:) },
-        { @"compress_tar_gz",    @"快速压缩为 .tar.gz", @"doc.zipper", @selector(actionCompressTarGz:) },
-        { @"compress_encrypted", @"加密压缩…",          @"lock.doc",   @selector(actionCompressEncrypted:) },
-    };
-    const size_t compressSpecCount = sizeof(compressSpecs) / sizeof(compressSpecs[0]);
-
-    const MyZipMenuActionSpec archiveSpecs[] = {
-        { @"smart_extract",     @"智能解压到当前位置", @"bolt.fill",         @selector(actionSmartExtract:) },
-        { @"extract_to_folder", @"解压到同名文件夹",   @"folder.badge.plus", @selector(actionExtractToFolder:) },
-        { @"extract_dialog",    @"解压到…",           @"arrow.up.bin",      @selector(actionExtractDialog:) },
-        { @"browse_archive",    @"用 MyZip 浏览",     @"eye",               @selector(actionBrowseArchive:) },
-        { @"test_archive",      @"测试压缩包完整性",   @"checkmark.shield",  @selector(actionTestArchive:) },
-    };
-    const size_t archiveSpecCount = sizeof(archiveSpecs) / sizeof(archiveSpecs[0]);
-
     NSMenu *submenu = [[NSMenu alloc] initWithTitle:@"MyZip"];
-    NSUInteger compressItemCount = 0;
-
-    for (size_t i = 0; i < compressSpecCount; i++) {
-        if ([enabledIDs containsObject:compressSpecs[i].actionId]) {
-            [submenu addItem:[self makeMenuItemForSpec:compressSpecs[i]]];
-            compressItemCount++;
-        }
-    }
+    NSUInteger compressItemCount = [self addEnabledCompressItemsToMenu:submenu enabledIDs:enabledIDs];
 
     NSArray<NSURL *> *archiveURLs = [self filterArchiveURLs:targetURLs];
     if (archiveURLs.count > 0) {
-        NSMutableArray<NSMenuItem *> *archiveItems = [NSMutableArray array];
-        for (size_t i = 0; i < archiveSpecCount; i++) {
-            if ([enabledIDs containsObject:archiveSpecs[i].actionId]) {
-                [archiveItems addObject:[self makeMenuItemForSpec:archiveSpecs[i]]];
-            }
-        }
-        if (archiveItems.count > 0) {
-            if (compressItemCount > 0) {
-                [submenu addItem:[NSMenuItem separatorItem]];
-            }
-            for (NSMenuItem *item in archiveItems) {
-                [submenu addItem:item];
-            }
-        }
+        [self addEnabledArchiveItemsToMenu:submenu
+                        afterCompressCount:compressItemCount
+                               enabledIDs:enabledIDs];
     }
 
     if (submenu.numberOfItems == 0) {
@@ -345,11 +455,12 @@ typedef struct {
     return components.URL;
 }
 
+- (void)openDispatchURL:(NSURL *)url {
+    [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
 - (void)dispatchAction:(NSString *)actionId archiveOnly:(BOOL)archiveOnly {
-    NSArray<NSURL *> *targetURLs = [self currentTargetURLs];
-    if (targetURLs.count == 0 && self.lastMenuURLs.count > 0) {
-        targetURLs = self.lastMenuURLs;
-    }
+    NSArray<NSURL *> *targetURLs = self.lastMenuURLs.count > 0 ? self.lastMenuURLs : [self currentTargetURLs];
     if (archiveOnly) {
         targetURLs = [self filterArchiveURLs:targetURLs];
     }
@@ -359,7 +470,7 @@ typedef struct {
 
     NSURL *launchURL = [self buildDispatchURLForAction:actionId urls:targetURLs];
     if (launchURL != nil) {
-        [[NSWorkspace sharedWorkspace] openURL:launchURL];
+        [self openDispatchURL:launchURL];
     }
 }
 

@@ -37,18 +37,25 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$PLIST_FILE" "$CONTENTS_DIR/Info.plist"
 
-# Generate crisp 16x16 (@1x) and 32x32 (@2x) transparent menu icons from the app icon.
-# Trim outer macOS app-icon grid margin (squircle sits at 100..924 inside 1024x1024)
-# by center-cropping to 856x856 (84..940) so the menu icon matches peer Finder icons in size.
+# Generate crisp 16x16 (@1x) / 32x32 (@2x) menu icons and 20x20 (@1x) / 40x40 (@2x)
+# toolbar icons from the app icon. Trim outer macOS app-icon grid margin (squircle sits
+# at 100..924 inside 1024x1024) by center-cropping to 856x856 (84..940) so the icons
+# match peer Finder icons in size.
 TMP_CROPPED_ICON="$(mktemp "${TMPDIR:-/tmp}/myzip-menu-icon.XXXXXX.png")"
 trap 'rm -f "$TMP_CROPPED_ICON"' EXIT
 
 sips -s format png -c 856 856 "$ICON_PNG" --out "$TMP_CROPPED_ICON" >/dev/null
 sips -s format png -z 16 16 "$TMP_CROPPED_ICON" --out "$RESOURCES_DIR/MyZipMenuIcon.png" >/dev/null
 sips -s format png -z 32 32 "$TMP_CROPPED_ICON" --out "$RESOURCES_DIR/MyZipMenuIcon@2x.png" >/dev/null
+sips -s format png -z 20 20 "$TMP_CROPPED_ICON" --out "$RESOURCES_DIR/MyZipToolbarIcon.png" >/dev/null
+sips -s format png -z 40 40 "$TMP_CROPPED_ICON" --out "$RESOURCES_DIR/MyZipToolbarIcon@2x.png" >/dev/null
 
-# Verify generated menu icons preserve full alpha channel and transparent corners (alpha == 0)
-for icon_spec in "MyZipMenuIcon.png:16" "MyZipMenuIcon@2x.png:32"; do
+# Verify generated menu and toolbar icons preserve full alpha channel and transparent corners (alpha == 0)
+for icon_spec in \
+  "MyZipMenuIcon.png:16" \
+  "MyZipMenuIcon@2x.png:32" \
+  "MyZipToolbarIcon.png:20" \
+  "MyZipToolbarIcon@2x.png:40"; do
   icon_name="${icon_spec%%:*}"
   expected_size="${icon_spec##*:}"
   icon_path="$RESOURCES_DIR/$icon_name"
