@@ -16,7 +16,7 @@ use crate::app::MyZipApp;
 use crate::icons::MyZipAssets;
 use crate::state::{
     FinderActionRequest, InitialLaunchEvent, default_handler_bundle_id_for_content_type,
-    is_silent_launch_event, parse_finder_url, percent_decode_query,
+    finder_action_requires_ui, is_silent_launch_event, parse_finder_url, percent_decode_query,
     register_myzip_as_default_archive_handler,
 };
 use crate::theme::layout;
@@ -223,7 +223,9 @@ fn main() {
                     for ev in batch {
                         match ev {
                             IncomingUrlEvent::FinderAction(req) => {
-                                cx.activate(true);
+                                if finder_action_requires_ui(req.action) {
+                                    cx.activate(true);
+                                }
                                 app.handle_finder_action(req, cx);
                             }
                             IncomingUrlEvent::FilePath(p) => file_paths.push(p),

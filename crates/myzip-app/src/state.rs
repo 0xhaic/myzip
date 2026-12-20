@@ -986,6 +986,20 @@ pub fn default_handler_bundle_id_for_content_type(content_type: &str) -> Option<
     }
 }
 
+/// Returns `true` for Finder actions that require surfacing/activating the app window
+/// (dialog, browser, or test-result UI). Silently handled actions (`compress_7z`, `compress_zip`,
+/// `compress_tar_gz`, `smart_extract`, `extract_to_folder`) return `false`.
+pub const fn finder_action_requires_ui(action: FinderMenuItemId) -> bool {
+    matches!(
+        action,
+        FinderMenuItemId::CompressDialog
+            | FinderMenuItemId::CompressEncrypted
+            | FinderMenuItemId::ExtractDialog
+            | FinderMenuItemId::BrowseArchive
+            | FinderMenuItemId::TestArchive
+    )
+}
+
 /// Pure check for silent cold launch:
 /// - Opening a known archive externally while the user configured double-click Smart Extract
 ///   AND MyZip is that file type's system default handler; or
@@ -1378,6 +1392,8 @@ pub enum PasswordPurpose {
         archive_path: PathBuf,
         options: ExtractOptions,
         reveal_in_finder: bool,
+        /// 若为 `true`，解锁后走静默后台解压通道，不弹出进度窗、不退出已有窗口。
+        silent_background: bool,
     },
     TestArchive(PathBuf),
     PreviewEntry {
@@ -2030,6 +2046,34 @@ mod tests {
             assert!(
                 !should_silent_launch_with_handler(Some(&req), &prefs, |_| true),
                 "{action:?} must not be silently launched"
+            );
+        }
+    }
+
+    #[test]
+    fn finder_action_ui_classification_separates_silent_and_ui_actions() {
+        for action in [
+            FinderMenuItemId::Compress7z,
+            FinderMenuItemId::CompressZip,
+            FinderMenuItemId::CompressTarGz,
+            FinderMenuItemId::SmartExtract,
+            FinderMenuItemId::ExtractToFolder,
+        ] {
+            assert!(
+                !finder_action_requires_ui(action),
+                "{action:?} should stay headless/background when already running"
+            );
+        }
+        for action in [
+            FinderMenuItemId::CompressDialog,
+            FinderMenuItemId::CompressEncrypted,
+            FinderMenuItemId::ExtractDialog,
+            FinderMenuItemId::BrowseArchive,
+            FinderMenuItemId::TestArchive,
+        ] {
+            assert!(
+                finder_action_requires_ui(action),
+                "{action:?} should activate the app window"
             );
         }
     }

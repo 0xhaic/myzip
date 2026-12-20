@@ -71,6 +71,8 @@ pub struct MyZipApp {
     pub window_handle: AnyWindowHandle,
     /// 本次进程是否为静默后台启动（隐藏窗口，完成后自动退出，除非需要用户交互/报错）。
     pub launched_silent: bool,
+    /// 初始冷启动事件处理完成后置为 `true`；此后来自外部的事件视为「已有运行窗口」。
+    pub has_finished_initial_launch: bool,
     next_toast_id: u64,
     preview_request_seq: u64,
     pending_post_open: PostOpenAction,
@@ -109,6 +111,7 @@ impl MyZipApp {
             focus_handle,
             window_handle,
             launched_silent: silent_launch,
+            has_finished_initial_launch: false,
             next_toast_id: 1,
             preview_request_seq: 0,
             pending_post_open: PostOpenAction::None,
@@ -149,6 +152,8 @@ impl MyZipApp {
             }
             None => {}
         }
+
+        app.has_finished_initial_launch = true;
 
         app
     }
@@ -1206,17 +1211,15 @@ impl MyZipApp {
     }
 
     /// 双击压缩包 / 外部系统打开压缩包的统一入口（包括访达「打开方式」、Dock 拖放与系统文件打开）。
-    /// - 仅当 MyZip 是该文件类型的系统默认打开程序且偏好为 `SmartExtract` 时：不打开浏览窗口、
-    ///   不做交互式冲突检测，直接按默认冲突策略与智能解压规则解压并在成功后退出。
+    /// - 仅当 MyZip 是该文件类型的系统默认打开程序且偏好为 `SmartExtract` 时：
+    ///   - 已有运行窗口（`has_finished_initial_launch`）：后台静默解压（不弹进度/冲突窗、不激活不退出窗口）；
+    ///   - 冷启动：隐藏窗口执行智能解压（无冲突/按默认策略完成后退出；需密码/报错时浮现窗口）。
     /// - 否则（包括右键「打开方式 → MyZip」打开非默认类型）：一律打开 ArchiveBrowser 浏览。
     fn open_archive_from_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if is_known_archive_path(&path)
             && self.preferences.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
             && is_myzip_default_handler_for_path(&path)
         {
-            if self.is_task_running() {
-                return;
-            }
             let dest_dir = path
                 .parent()
                 .map(Path::to_path_buf)
@@ -1224,16 +1227,33 @@ impl MyZipApp {
             let policy = self.preferences.default_conflict_policy;
             let exclude_junk = self.preferences.exclude_macos_junk;
             let reveal = self.preferences.reveal_after_extract;
-            self.launch_smart_extract(
-                path,
-                dest_dir,
-                None,
-                None,
-                policy,
-                exclude_junk,
-                reveal,
-                cx,
-            );
+            if self.has_finished_initial_launch {
+                let options = ExtractOptions {
+                    destination: dest_dir,
+                    mode: ExtractMode::SmartAuto,
+                    conflict_policy: policy,
+                    selected_paths: None,
+                    password: None,
+                    exclude_macos_junk: exclude_junk,
+                    preserve_paths: true,
+                    validate_paths: true,
+                };
+                self.run_silent_background_extract(path, options, reveal, cx);
+            } else {
+                if self.is_task_running() {
+                    return;
+                }
+                self.launch_smart_extract(
+                    path,
+                    dest_dir,
+                    None,
+                    None,
+                    policy,
+                    exclude_junk,
+                    reveal,
+                    cx,
+                );
+            }
         } else {
             self.open_archive_path(path, None, cx);
         }
@@ -1684,6 +1704,7 @@ impl MyZipApp {
                                 archive_path,
                                 options,
                                 reveal_in_finder,
+                                silent_background: false,
                             },
                             archive_name.clone(),
                             format!("解压「{archive_name}」需要输入密码"),
@@ -1698,6 +1719,7 @@ impl MyZipApp {
                                 archive_path,
                                 options,
                                 reveal_in_finder,
+                                silent_background: false,
                             },
                             archive_name.clone(),
                             format!("解压「{archive_name}」需要输入密码"),
@@ -2456,10 +2478,15 @@ impl MyZipApp {
                 archive_path,
                 mut options,
                 reveal_in_finder,
+                silent_background,
             } => {
-                let is_smart = options.mode == ExtractMode::SmartAuto;
                 options.password = Some(pw);
-                self.run_extract(archive_path, options, reveal_in_finder, is_smart, cx);
+                if silent_background {
+                    self.run_silent_background_extract(archive_path, options, reveal_in_finder, cx);
+                } else {
+                    let is_smart = options.mode == ExtractMode::SmartAuto;
+                    self.run_extract(archive_path, options, reveal_in_finder, is_smart, cx);
+                }
             }
             PasswordPurpose::TestArchive(path) => {
                 self.run_test_archive_with_password(path, Some(pw), cx);
@@ -2818,21 +2845,57 @@ impl MyZipApp {
                 self.focus_text_field(TextFieldId::CompressPassword, cx);
             }
             FinderMenuItemId::Compress7z => {
-                self.run_quick_compress(existing, ArchiveFormat::SevenZ, cx);
+                if self.has_finished_initial_launch {
+                    self.run_quick_compress_silent_background(
+                        existing,
+                        ArchiveFormat::SevenZ,
+                        cx,
+                    );
+                } else {
+                    self.run_quick_compress(existing, ArchiveFormat::SevenZ, cx);
+                }
             }
             FinderMenuItemId::CompressZip => {
-                self.run_quick_compress(existing, ArchiveFormat::Zip, cx);
+                if self.has_finished_initial_launch {
+                    self.run_quick_compress_silent_background(existing, ArchiveFormat::Zip, cx);
+                } else {
+                    self.run_quick_compress(existing, ArchiveFormat::Zip, cx);
+                }
             }
             FinderMenuItemId::CompressTarGz => {
-                self.run_quick_compress(existing, ArchiveFormat::TarGz, cx);
+                if self.has_finished_initial_launch {
+                    self.run_quick_compress_silent_background(
+                        existing,
+                        ArchiveFormat::TarGz,
+                        cx,
+                    );
+                } else {
+                    self.run_quick_compress(existing, ArchiveFormat::TarGz, cx);
+                }
             }
             FinderMenuItemId::SmartExtract => {
                 let targets = if archives.is_empty() { existing } else { archives };
-                self.start_extract_batch(targets, ExtractMode::SmartAuto, cx);
+                if self.has_finished_initial_launch {
+                    self.run_finder_extract_batch_silent_background(
+                        targets,
+                        ExtractMode::SmartAuto,
+                        cx,
+                    );
+                } else {
+                    self.start_extract_batch(targets, ExtractMode::SmartAuto, cx);
+                }
             }
             FinderMenuItemId::ExtractToFolder => {
                 let targets = if archives.is_empty() { existing } else { archives };
-                self.start_extract_batch(targets, ExtractMode::AlwaysCreateFolder, cx);
+                if self.has_finished_initial_launch {
+                    self.run_finder_extract_batch_silent_background(
+                        targets,
+                        ExtractMode::AlwaysCreateFolder,
+                        cx,
+                    );
+                } else {
+                    self.start_extract_batch(targets, ExtractMode::AlwaysCreateFolder, cx);
+                }
             }
             FinderMenuItemId::ExtractDialog => {
                 let target = archives.into_iter().next().unwrap_or_else(|| existing[0].clone());
@@ -2901,26 +2964,19 @@ impl MyZipApp {
         self.run_extract(archive_path, options, reveal, false, cx);
     }
 
-    fn run_quick_compress(
-        &mut self,
-        sources: Vec<PathBuf>,
-        format: ArchiveFormat,
-        cx: &mut Context<Self>,
-    ) {
-        if sources.is_empty() || self.is_task_running() {
-            return;
-        }
-        let close_on_complete = self.launched_silent;
-        let Some(service) = self.require_service(cx) else {
-            return;
-        };
-
-        let out_dir = sources[0]
+    /// 计算快速压缩的输出路径、名称与选项（供前台进度压缩与运行中静默后台压缩共用）。
+    fn build_quick_compress_plan(
+        &self,
+        sources: &[PathBuf],
+        format: &ArchiveFormat,
+    ) -> Option<(PathBuf, String, CompressOptions)> {
+        let first = sources.first()?;
+        let out_dir = first
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(default_downloads_dir()));
         let stem = if sources.len() == 1 {
-            sources[0]
+            first
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
@@ -2940,7 +2996,6 @@ impl MyZipApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Archive")
             .to_string();
-
         let options = CompressOptions {
             format: format.clone(),
             level: self.preferences.default_compress_level,
@@ -2950,12 +3005,231 @@ impl MyZipApp {
             split_volume: None,
             exclude_macos_junk: self.preferences.exclude_macos_junk,
             threads: None,
-            solid: if format == ArchiveFormat::SevenZ {
+            solid: if *format == ArchiveFormat::SevenZ {
                 Some(true)
             } else {
                 None
             },
             store_symlinks: false,
+        };
+        Some((output_path, output_name, options))
+    }
+
+    /// 已有运行窗口时，访达触发的快速压缩在后台静默执行（不弹进度层、不激活/退出窗口）。
+    fn run_quick_compress_silent_background(
+        &mut self,
+        sources: Vec<PathBuf>,
+        format: ArchiveFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let Some((output_path, _output_name, options)) =
+            self.build_quick_compress_plan(&sources, &format)
+        else {
+            return;
+        };
+        let Some(service) = self.require_service(cx) else {
+            return;
+        };
+
+        let out_bg = output_path;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = service.create_archive(&sources, &out_bg, &options, None, None);
+                    if let Ok(ref created) = res {
+                        let _ = Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(created)
+                            .status();
+                    }
+                    res
+                })
+                .await;
+
+            if let Err(err) = result {
+                let _ = this.update(cx, |app, cx| {
+                    app.ensure_window_visible(cx);
+                    app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 已有运行窗口时，外部触发的智能解压静默在后台执行（不弹进度层、不激活/退出窗口）。
+    fn run_silent_background_extract(
+        &mut self,
+        archive_path: PathBuf,
+        options: ExtractOptions,
+        reveal_in_finder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.require_service(cx) else {
+            return;
+        };
+        let archive_name_for_dialog = archive_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+        let path_for_dialog = archive_path.clone();
+        let options_for_dialog = options.clone();
+
+        cx.spawn(async move |this, cx| {
+            let path_bg = archive_path;
+            let options_bg = options;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = service.extract_archive(&path_bg, &options_bg, None, None);
+                    if let Ok(ref extract_res) = res
+                        && reveal_in_finder
+                    {
+                        let _ = Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(&extract_res.output_dir)
+                            .status();
+                    }
+                    res
+                })
+                .await;
+
+            if let Err(err) = result {
+                let _ = this.update(cx, |app, cx| match err {
+                    err @ (ArchiveError::EncryptedHeaderNeedsPassword
+                    | ArchiveError::WrongPassword) => {
+                        let wrong = matches!(err, ArchiveError::WrongPassword);
+                        app.show_password_dialog(
+                            PasswordPurpose::ExtractArchive {
+                                archive_path: path_for_dialog,
+                                options: options_for_dialog,
+                                reveal_in_finder,
+                                silent_background: true,
+                            },
+                            archive_name_for_dialog.clone(),
+                            format!("解压「{archive_name_for_dialog}」需要输入密码"),
+                            wrong.then(|| "密码错误，请核对后重新输入。".to_string()),
+                            cx,
+                        );
+                    }
+                    err => {
+                        app.ensure_window_visible(cx);
+                        app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 已有运行窗口时，访达右键/工具栏 `smart_extract` 与 `extract_to_folder` 静默批量解压。
+    fn run_finder_extract_batch_silent_background(
+        &mut self,
+        archives: Vec<PathBuf>,
+        mode: ExtractMode,
+        cx: &mut Context<Self>,
+    ) {
+        if archives.is_empty() {
+            return;
+        }
+        let Some(service) = self.require_service(cx) else {
+            return;
+        };
+        let conflict_policy = self.preferences.default_conflict_policy;
+        let exclude_macos_junk = self.preferences.exclude_macos_junk;
+        let reveal_after_extract = self.preferences.reveal_after_extract;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut last_output_dir: Option<PathBuf> = None;
+                    for archive_path in &archives {
+                        let destination = archive_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from(default_downloads_dir()));
+                        let options = ExtractOptions {
+                            destination,
+                            mode,
+                            conflict_policy,
+                            selected_paths: None,
+                            password: None,
+                            exclude_macos_junk,
+                            preserve_paths: true,
+                            validate_paths: true,
+                        };
+                        match service.extract_archive(archive_path, &options, None, None) {
+                            Ok(res) => last_output_dir = Some(res.output_dir),
+                            Err(err) => return Err((err, archive_path.clone(), options)),
+                        }
+                    }
+                    if reveal_after_extract
+                        && let Some(output_dir) = last_output_dir
+                    {
+                        let _ = Command::new("/usr/bin/open")
+                            .arg("-R")
+                            .arg(&output_dir)
+                            .status();
+                    }
+                    Ok(())
+                })
+                .await;
+
+            if let Err((err, archive_path, options)) = result {
+                let archive_name = archive_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("archive")
+                    .to_string();
+                let _ = this.update(cx, |app, cx| match err {
+                    err @ (ArchiveError::EncryptedHeaderNeedsPassword
+                    | ArchiveError::WrongPassword) => {
+                        let wrong = matches!(err, ArchiveError::WrongPassword);
+                        app.show_password_dialog(
+                            PasswordPurpose::ExtractArchive {
+                                archive_path,
+                                options,
+                                reveal_in_finder: reveal_after_extract,
+                                silent_background: true,
+                            },
+                            archive_name.clone(),
+                            format!("解压「{archive_name}」需要输入密码"),
+                            wrong.then(|| "密码错误，请核对后重新输入。".to_string()),
+                            cx,
+                        );
+                    }
+                    err => {
+                        app.ensure_window_visible(cx);
+                        app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_quick_compress(
+        &mut self,
+        sources: Vec<PathBuf>,
+        format: ArchiveFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() || self.is_task_running() {
+            return;
+        }
+        let close_on_complete = self.launched_silent;
+        let Some(service) = self.require_service(cx) else {
+            return;
+        };
+        let Some((output_path, output_name, options)) =
+            self.build_quick_compress_plan(&sources, &format)
+        else {
+            return;
         };
 
         let cancel_token = CancelToken::new();
