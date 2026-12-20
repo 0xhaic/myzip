@@ -69,6 +69,8 @@ pub struct MyZipApp {
     pub text_field_select_all: bool,
     pub focus_handle: FocusHandle,
     pub window_handle: AnyWindowHandle,
+    /// 本次进程是否为静默后台启动（隐藏窗口，完成后自动退出，除非需要用户交互/报错）。
+    pub launched_silent: bool,
     next_toast_id: u64,
     preview_request_seq: u64,
     pending_post_open: PostOpenAction,
@@ -106,18 +108,22 @@ impl MyZipApp {
             text_field_select_all: false,
             focus_handle,
             window_handle,
+            launched_silent: silent_launch,
             next_toast_id: 1,
             preview_request_seq: 0,
             pending_post_open: PostOpenAction::None,
             pending_extract_queue: Vec::new(),
         };
 
-        app.refresh_finder_extension_status(cx);
+        if !silent_launch {
+            app.refresh_finder_extension_status(cx);
+        }
 
         if let Some(err) = app.engine_error.clone() {
             if silent_launch {
                 window.activate_window();
                 cx.activate(true);
+                app.launched_silent = false;
             }
             app.push_toast(ToastKind::Error, err, None, cx);
         }
@@ -134,6 +140,12 @@ impl MyZipApp {
             }
             Some(InitialLaunchEvent::FinderAction(req)) => {
                 app.handle_finder_action(req, cx);
+                // 静默启动的访达动作若未能进入后台任务（如源路径不存在或无引擎），立即浮现窗口展示提示。
+                if silent_launch && app.modal.is_none() {
+                    window.activate_window();
+                    cx.activate(true);
+                    app.launched_silent = false;
+                }
             }
             None => {}
         }
@@ -152,6 +164,7 @@ impl MyZipApp {
 
     /// 将因静默启动而隐藏的窗口浮现并激活，用于需要用户交互或错误提示的分支。
     fn ensure_window_visible(&mut self, cx: &mut Context<Self>) {
+        self.launched_silent = false;
         let handle = self.window_handle;
         let _ = handle.update(cx, |_, window, _| {
             window.activate_window();
@@ -2768,6 +2781,7 @@ impl MyZipApp {
     /// Execute an action triggered by `MyZipFinderSync.appex` via `myzip://finder?...`.
     pub fn handle_finder_action(&mut self, req: FinderActionRequest, cx: &mut Context<Self>) {
         if self.is_task_running() {
+            self.ensure_window_visible(cx);
             self.push_toast(
                 ToastKind::Info,
                 "当前有任务正在进行，请等待完成后再执行访达操作。",
@@ -2779,6 +2793,7 @@ impl MyZipApp {
 
         let existing: Vec<PathBuf> = req.paths.into_iter().filter(|p| p.exists()).collect();
         if existing.is_empty() {
+            self.ensure_window_visible(cx);
             self.push_toast(
                 ToastKind::Warning,
                 "未接收到有效的文件或文件夹路径。",
@@ -2895,6 +2910,7 @@ impl MyZipApp {
         if sources.is_empty() || self.is_task_running() {
             return;
         }
+        let close_on_complete = self.launched_silent;
         let Some(service) = self.require_service(cx) else {
             return;
         };
@@ -2992,15 +3008,28 @@ impl MyZipApp {
                 app.modal = None;
                 match result {
                     Ok(created_path) => {
-                        app.reveal_in_finder(&created_path, cx);
-                        app.push_toast(
-                            ToastKind::Success,
-                            format!("快速压缩完成：{}", shorten_home_path(&created_path)),
-                            Some(created_path),
-                            cx,
-                        );
+                        if close_on_complete {
+                            // 静默后台快速压缩：退出前同步触发 Finder 定位，避免随进程退出丢失请求。
+                            let _ = Command::new("/usr/bin/open")
+                                .arg("-R")
+                                .arg(&created_path)
+                                .status();
+                            app.modal = None;
+                            app.active_text_field = None;
+                            app.pending_extract_queue.clear();
+                            cx.quit();
+                        } else {
+                            app.reveal_in_finder(&created_path, cx);
+                            app.push_toast(
+                                ToastKind::Success,
+                                format!("快速压缩完成：{}", shorten_home_path(&created_path)),
+                                Some(created_path),
+                                cx,
+                            );
+                        }
                     }
                     Err(ArchiveError::Cancelled) => {
+                        app.ensure_window_visible(cx);
                         app.push_toast(
                             ToastKind::Info,
                             friendly_error_message(&ArchiveError::Cancelled),
@@ -3009,6 +3038,7 @@ impl MyZipApp {
                         );
                     }
                     Err(err) => {
+                        app.ensure_window_visible(cx);
                         app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
                     }
                 }

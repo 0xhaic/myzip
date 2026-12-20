@@ -16,7 +16,7 @@ use crate::app::MyZipApp;
 use crate::icons::MyZipAssets;
 use crate::state::{
     FinderActionRequest, InitialLaunchEvent, default_handler_bundle_id_for_content_type,
-    is_silent_smart_extract_event, parse_finder_url, percent_decode_query,
+    is_silent_launch_event, parse_finder_url, percent_decode_query,
     register_myzip_as_default_archive_handler,
 };
 use crate::theme::layout;
@@ -181,7 +181,7 @@ fn main() {
             })
         });
 
-        let silent_launch = is_silent_smart_extract_event(initial_event.as_ref());
+        let silent_launch = is_silent_launch_event(initial_event.as_ref());
         if !silent_launch {
             cx.activate(true);
         }

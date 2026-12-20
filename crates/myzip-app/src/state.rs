@@ -986,9 +986,11 @@ pub fn default_handler_bundle_id_for_content_type(content_type: &str) -> Option<
     }
 }
 
-/// Pure check for silent Smart Extract launch: opening a known archive externally while the
-/// user has configured double-click to run Smart Extract directly AND MyZip is that file
-/// type's system default handler.
+/// Pure check for silent cold launch:
+/// - Opening a known archive externally while the user configured double-click Smart Extract
+///   AND MyZip is that file type's system default handler; or
+/// - Finder quick compress actions (`compress_7z` / `compress_zip` / `compress_tar_gz`) with
+///   at least one target path, which run fully in the background without flashing a window.
 pub fn should_silent_launch_with_handler(
     event: Option<&InitialLaunchEvent>,
     prefs: &UserPreferences,
@@ -1000,12 +1002,21 @@ pub fn should_silent_launch_with_handler(
                 && prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
                 && is_default_handler(path)
         }
-        _ => false,
+        Some(InitialLaunchEvent::FinderAction(req)) => {
+            matches!(
+                req.action,
+                FinderMenuItemId::Compress7z
+                    | FinderMenuItemId::CompressZip
+                    | FinderMenuItemId::CompressTarGz
+            ) && !req.paths.is_empty()
+        }
+        None => false,
     }
 }
 
-/// Returns `true` when the app is cold-launched to silently smart-extract an archive.
-pub fn is_silent_smart_extract_event(event: Option<&InitialLaunchEvent>) -> bool {
+/// Returns `true` when the app is cold-launched to silently run a Smart Extract or quick
+/// compress action without flashing the window.
+pub fn is_silent_launch_event(event: Option<&InitialLaunchEvent>) -> bool {
     should_silent_launch(event, &UserPreferences::load())
 }
 
@@ -1972,6 +1983,55 @@ mod tests {
             |_| true,
         ));
         assert!(!should_silent_launch_with_handler(None, &prefs, |_| true));
+    }
+
+    #[test]
+    fn should_silent_launch_for_quick_compress_finder_actions() {
+        let prefs = UserPreferences::default();
+        let target = PathBuf::from("/Users/test/Downloads/demo.txt");
+
+        for action in [
+            FinderMenuItemId::Compress7z,
+            FinderMenuItemId::CompressZip,
+            FinderMenuItemId::CompressTarGz,
+        ] {
+            let req = InitialLaunchEvent::FinderAction(FinderActionRequest {
+                action,
+                paths: vec![target.clone()],
+            });
+            assert!(
+                should_silent_launch_with_handler(Some(&req), &prefs, |_| false),
+                "{action:?} with non-empty paths should be silent"
+            );
+
+            let empty_req = InitialLaunchEvent::FinderAction(FinderActionRequest {
+                action,
+                paths: Vec::new(),
+            });
+            assert!(
+                !should_silent_launch_with_handler(Some(&empty_req), &prefs, |_| false),
+                "{action:?} with empty paths must not be silent"
+            );
+        }
+
+        for action in [
+            FinderMenuItemId::CompressDialog,
+            FinderMenuItemId::CompressEncrypted,
+            FinderMenuItemId::SmartExtract,
+            FinderMenuItemId::ExtractToFolder,
+            FinderMenuItemId::ExtractDialog,
+            FinderMenuItemId::BrowseArchive,
+            FinderMenuItemId::TestArchive,
+        ] {
+            let req = InitialLaunchEvent::FinderAction(FinderActionRequest {
+                action,
+                paths: vec![target.clone()],
+            });
+            assert!(
+                !should_silent_launch_with_handler(Some(&req), &prefs, |_| true),
+                "{action:?} must not be silently launched"
+            );
+        }
     }
 
     #[test]
