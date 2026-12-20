@@ -25,7 +25,7 @@ pub const MAX_RECENT_ARCHIVES: usize = 8;
 pub const MYZIP_BUNDLE_ID: &str = "com.myzip.app";
 
 /// Bundle identifier of the embedded background document-handler helper app
-/// (`MyZip.app/Contents/Library/Helpers/MyZipHelper.app`).
+/// (`MyZip.app/Contents/Library/LoginItems/MyZipHelper.app`).
 pub const MYZIP_HELPER_BUNDLE_ID: &str = "com.myzip.app.helper";
 
 /// Atomically write `content` to `path` via a sibling temporary file, `sync_all`, and `rename`.

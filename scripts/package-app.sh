@@ -110,10 +110,10 @@ if [[ -x "$ROOT_DIR/finder-extension/build-extension.sh" ]]; then
 fi
 
 # Build & bundle embedded background double-click document helper app
-HELPER_APP="$CONTENTS/Library/Helpers/MyZipHelper.app"
+HELPER_APP="$CONTENTS/Library/LoginItems/MyZipHelper.app"
 if [[ -x "$ROOT_DIR/helper/build-helper.sh" ]]; then
   echo "==> Building background document helper ($HELPER_APP)..."
-  mkdir -p "$CONTENTS/Library/Helpers"
+  mkdir -p "$CONTENTS/Library/LoginItems"
   "$ROOT_DIR/helper/build-helper.sh" "$HELPER_APP"
 else
   echo "Error: helper/build-helper.sh not found or not executable." >&2
@@ -143,6 +143,9 @@ if [[ -d "$SIBLING_BUNDLE" ]]; then
     pluginkit -r "$SIBLING_BUNDLE/Contents/PlugIns/MyZipFinderSync.appex" >/dev/null 2>&1 || true
   fi
   if [[ -x "$LSREGISTER" ]]; then
+    if [[ -d "$SIBLING_BUNDLE/Contents/Library/LoginItems/MyZipHelper.app" ]]; then
+      "$LSREGISTER" -u "$SIBLING_BUNDLE/Contents/Library/LoginItems/MyZipHelper.app" >/dev/null 2>&1 || true
+    fi
     if [[ -d "$SIBLING_BUNDLE/Contents/Library/Helpers/MyZipHelper.app" ]]; then
       "$LSREGISTER" -u "$SIBLING_BUNDLE/Contents/Library/Helpers/MyZipHelper.app" >/dev/null 2>&1 || true
     fi
