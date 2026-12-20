@@ -18,8 +18,9 @@ use crate::icons::MyZipAssets;
 use crate::state::{
     FinderActionRequest, InitialLaunchEvent, deactivate_myzip_app_if_active,
     default_handler_bundle_id_for_content_type, finder_action_requires_ui,
-    is_silent_external_file_open, is_silent_launch_event, parse_finder_url, percent_decode_query,
-    register_myzip_as_default_archive_handler,
+    is_silent_double_click_archive, is_silent_external_file_open, is_silent_launch_event,
+    parse_double_click_url, parse_finder_url, percent_decode_query,
+    register_default_handler_for_utis, register_myzip_as_default_archive_handler,
 };
 use crate::theme::layout;
 
@@ -27,6 +28,8 @@ use crate::theme::layout;
 enum IncomingUrlEvent {
     FinderAction(FinderActionRequest),
     FilePath(PathBuf),
+    /// `myzip://double-click?path=...` dispatched by the embedded background helper.
+    DoubleClickArchive(PathBuf),
 }
 
 fn incoming_event_is_silent_external(event: &IncomingUrlEvent) -> bool {
@@ -35,6 +38,7 @@ fn incoming_event_is_silent_external(event: &IncomingUrlEvent) -> bool {
             !finder_action_requires_ui(req.action) && !req.paths.is_empty()
         }
         IncomingUrlEvent::FilePath(path) => is_silent_external_file_open(path),
+        IncomingUrlEvent::DoubleClickArchive(path) => is_silent_double_click_archive(path),
     }
 }
 
@@ -42,6 +46,9 @@ fn parse_cli_initial_event() -> Option<InitialLaunchEvent> {
     std::env::args().skip(1).find_map(|arg| {
         if arg.starts_with('-') {
             return None;
+        }
+        if let Some(path) = parse_double_click_url(&arg) {
+            return Some(InitialLaunchEvent::DoubleClickArchive(path));
         }
         if let Some(req) = parse_finder_url(&arg) {
             return Some(InitialLaunchEvent::FinderAction(req));
@@ -57,6 +64,9 @@ fn parse_cli_initial_event() -> Option<InitialLaunchEvent> {
 
 /// Convert a macOS `myzip://...` or `file://...` URL from `on_open_urls` into an event.
 fn parse_incoming_url(raw: &str) -> Option<IncomingUrlEvent> {
+    if let Some(path) = parse_double_click_url(raw) {
+        return Some(IncomingUrlEvent::DoubleClickArchive(path));
+    }
     if let Some(req) = parse_finder_url(raw) {
         return Some(IncomingUrlEvent::FinderAction(req));
     }
@@ -88,6 +98,9 @@ fn drain_first_pending_event(
     Some(match queue.remove(0) {
         IncomingUrlEvent::FinderAction(req) => InitialLaunchEvent::FinderAction(req),
         IncomingUrlEvent::FilePath(path) => InitialLaunchEvent::OpenPath(path),
+        IncomingUrlEvent::DoubleClickArchive(path) => {
+            InitialLaunchEvent::DoubleClickArchive(path)
+        }
     })
 }
 
@@ -124,7 +137,10 @@ fn main() {
     {
         match register_myzip_as_default_archive_handler() {
             Ok(utis) => {
-                println!("已将 MyZip 关联为 {} 种常用压缩包格式的默认打开程序：", utis.len());
+                println!(
+                    "已提交 {} 种常用压缩包格式的默认打开程序关联请求（LaunchServices 可能异步生效并弹出系统确认）：",
+                    utis.len()
+                );
                 for uti in utis {
                     let current = default_handler_bundle_id_for_content_type(uti)
                         .unwrap_or_else(|| "未设置".to_string());
@@ -134,6 +150,42 @@ fn main() {
             }
             Err(err) => {
                 eprintln!("关联压缩包默认打开程序失败：{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--set-default-handler-for-utis") {
+        let bundle_id = raw_args.get(2).map(String::as_str).unwrap_or_default();
+        let utis: Vec<&str> = raw_args
+            .iter()
+            .skip(3)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if bundle_id.is_empty() || utis.is_empty() {
+            eprintln!(
+                "Usage: myzip-app --set-default-handler-for-utis <bundle_id> <uti> [<uti>...]"
+            );
+            std::process::exit(2);
+        }
+        match register_default_handler_for_utis(&utis, bundle_id) {
+            Ok(registered) => {
+                println!(
+                    "已提交 {} 个 UTI 的默认处理器请求 -> {}（LaunchServices 可能异步生效）：",
+                    registered.len(),
+                    bundle_id
+                );
+                for uti in registered {
+                    let current = default_handler_bundle_id_for_content_type(&uti)
+                        .unwrap_or_else(|| "未设置".to_string());
+                    println!("  - {uti} (当前默认处理程序：{current})");
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("设置默认处理器失败：{err}");
                 std::process::exit(1);
             }
         }
@@ -294,6 +346,9 @@ fn main() {
                                 app.handle_finder_action(req, cx);
                             }
                             IncomingUrlEvent::FilePath(p) => file_paths.push(p),
+                            IncomingUrlEvent::DoubleClickArchive(path) => {
+                                app.handle_double_click_archive(path, cx);
+                            }
                         }
                     }
                     if !file_paths.is_empty() {

@@ -25,14 +25,16 @@ use crate::menus::{
 };
 use crate::state::{
     ActiveModal, AppView, BrowseViewMode, CompressDialogState, ConflictDialogState,
-    ContextMenuState, DeleteConfirmState, DoubleClickArchiveAction, DragHoverState,
-    ExtractDialogState, FINDER_EXTENSION_BUNDLE_ID, FinderActionRequest, FinderExtensionState,
-    FinderExtensionStatus, FinderMenuItemId, InfoDialogMode, InitialLaunchEvent, OpenArchiveState,
-    PasswordDialogState, PasswordPurpose, PreviewPaneState, ProgressSheetState,
-    SettingsDialogState, TextFieldId, ToastKind, ToastNotification, UserPreferences,
-    build_temp_open_dir, default_downloads_dir, expand_tilde, friendly_error_message,
-    is_known_archive_path, is_myzip_default_handler_for_path, shorten_home_path,
-    should_silent_launch, unique_archive_output_path, validate_extracted_open_file,
+    ContextMenuState, DefaultArchiveToolStatus, DeleteConfirmState, DoubleClickArchiveAction,
+    DragHoverState, ExtractDialogState, FINDER_EXTENSION_BUNDLE_ID, FinderActionRequest,
+    FinderExtensionState, FinderExtensionStatus, FinderMenuItemId, InfoDialogMode,
+    InitialLaunchEvent, MYZIP_HELPER_BUNDLE_ID, OpenArchiveState, PasswordDialogState,
+    PasswordPurpose, PreviewPaneState, ProgressSheetState, SettingsDialogState, TextFieldId,
+    ToastKind, ToastNotification, UserPreferences, build_temp_open_dir, default_downloads_dir,
+    expand_tilde, friendly_error_message, is_known_archive_path,
+    is_myzip_default_handler_for_path, preferred_archive_handler_bundle_id,
+    register_myzip_as_default_archive_handler, shorten_home_path, should_silent_launch,
+    unique_archive_output_path, validate_extracted_open_file,
 };
 use crate::theme::{Theme, UI_FONT};
 use crate::views;
@@ -60,6 +62,8 @@ pub struct MyZipApp {
     pub engine_error: Option<String>,
     pub preferences: UserPreferences,
     pub finder_extension_status: FinderExtensionStatus,
+    /// Read-only default archive handler detection for the Settings "default tool" card.
+    pub default_archive_tool_status: DefaultArchiveToolStatus,
     pub view: AppView,
     pub archive: Option<OpenArchiveState>,
     pub modal: Option<ActiveModal>,
@@ -103,6 +107,7 @@ impl MyZipApp {
             engine_error,
             preferences,
             finder_extension_status: FinderExtensionStatus::default(),
+            default_archive_tool_status: DefaultArchiveToolStatus::detect(),
             view: AppView::Home,
             archive: None,
             modal: None,
@@ -152,6 +157,9 @@ impl MyZipApp {
                     cx.activate(true);
                     app.launched_silent = false;
                 }
+            }
+            Some(InitialLaunchEvent::DoubleClickArchive(path)) => {
+                app.handle_double_click_archive(path, cx);
             }
             None => {}
         }
@@ -1252,6 +1260,48 @@ impl MyZipApp {
                 if self.is_task_running() {
                     return;
                 }
+                self.launch_smart_extract(
+                    path,
+                    dest_dir,
+                    None,
+                    None,
+                    policy,
+                    exclude_junk,
+                    reveal,
+                    cx,
+                );
+            }
+        } else {
+            self.open_archive_path(path, None, cx);
+        }
+    }
+
+    /// 双击压缩包助手派发入口（`myzip://double-click?path=...`）。
+    /// 助手以 `activates = NO` 派发，不激活主程序；按偏好决定静默解压或正常浏览。
+    pub fn handle_double_click_archive(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if is_known_archive_path(&path)
+            && self.preferences.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+        {
+            let dest_dir = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(default_downloads_dir()));
+            let policy = self.preferences.default_conflict_policy;
+            let exclude_junk = self.preferences.exclude_macos_junk;
+            let reveal = self.preferences.reveal_after_extract;
+            if self.has_finished_initial_launch {
+                let options = ExtractOptions {
+                    destination: dest_dir,
+                    mode: ExtractMode::SmartAuto,
+                    conflict_policy: policy,
+                    selected_paths: None,
+                    password: None,
+                    exclude_macos_junk: exclude_junk,
+                    preserve_paths: true,
+                    validate_paths: true,
+                };
+                self.run_silent_background_extract(path, options, reveal, cx);
+            } else {
                 self.launch_smart_extract(
                     path,
                     dest_dir,
@@ -2429,6 +2479,7 @@ impl MyZipApp {
         self.active_text_field = None;
         self.modal = Some(ActiveModal::Settings(SettingsDialogState::default()));
         self.refresh_finder_extension_status(cx);
+        self.refresh_default_archive_handler_status(cx);
         cx.notify();
     }
 
@@ -2611,6 +2662,85 @@ impl MyZipApp {
             let _ = this.update(cx, |app, cx| {
                 app.finder_extension_status = status;
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_default_archive_handler_status(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { DefaultArchiveToolStatus::detect() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.default_archive_tool_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Set MyZip (preferring the embedded background helper) as the system default archive
+    /// handler. Invoked only from the Settings "设为默认压缩工具" button.
+    /// LaunchServices writes are asynchronous and may show a system confirmation prompt;
+    /// poll read-only status afterwards without re-issuing writes.
+    pub fn set_as_default_archive_tool(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let expect_helper = preferred_archive_handler_bundle_id() == MYZIP_HELPER_BUNDLE_ID;
+            let result = cx
+                .background_executor()
+                .spawn(async move { register_myzip_as_default_archive_handler() })
+                .await;
+
+            let (status, toast_kind, toast_msg) = match result {
+                Ok(utis) => {
+                    let mut status = cx
+                        .background_executor()
+                        .spawn(async move { DefaultArchiveToolStatus::detect() })
+                        .await;
+                    for _ in 0..25 {
+                        if status.is_default && (!expect_helper || status.uses_helper) {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(400))
+                            .await;
+                        status = cx
+                            .background_executor()
+                            .spawn(async move { DefaultArchiveToolStatus::detect() })
+                            .await;
+                    }
+                    let effective = status.is_default && (!expect_helper || status.uses_helper);
+                    let status_label = status.label();
+                    if effective {
+                        (
+                            status,
+                            ToastKind::Success,
+                            format!(
+                                "已将 MyZip 设为 {} 种常用压缩包格式的默认压缩工具（{}）",
+                                utis.len(),
+                                status_label
+                            ),
+                        )
+                    } else {
+                        (
+                            status,
+                            ToastKind::Info,
+                            "已向系统请求设为默认压缩工具，请在系统确认弹窗中点击确认后生效。".to_string(),
+                        )
+                    }
+                }
+                Err(err) => (
+                    DefaultArchiveToolStatus::detect(),
+                    ToastKind::Error,
+                    format!("设置默认压缩工具失败：{err}"),
+                ),
+            };
+
+            let _ = this.update(cx, |app, cx| {
+                app.default_archive_tool_status = status;
+                app.push_toast(toast_kind, toast_msg, None, cx);
             });
         })
         .detach();

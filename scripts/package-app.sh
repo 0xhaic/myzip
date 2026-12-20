@@ -109,10 +109,24 @@ if [[ -x "$ROOT_DIR/finder-extension/build-extension.sh" ]]; then
   "$ROOT_DIR/finder-extension/build-extension.sh" "$APPEX_PATH"
 fi
 
-# Inside-out ad-hoc signing: sign 7zz first, keep .appex sandbox entitlements intact, then sign outer .app WITHOUT --deep
+# Build & bundle embedded background double-click document helper app
+HELPER_APP="$CONTENTS/Library/Helpers/MyZipHelper.app"
+if [[ -x "$ROOT_DIR/helper/build-helper.sh" ]]; then
+  echo "==> Building background document helper ($HELPER_APP)..."
+  mkdir -p "$CONTENTS/Library/Helpers"
+  "$ROOT_DIR/helper/build-helper.sh" "$HELPER_APP"
+else
+  echo "Error: helper/build-helper.sh not found or not executable." >&2
+  exit 1
+fi
+
+# Inside-out ad-hoc signing: sign 7zz, keep .appex sandbox entitlements intact & helper signed, then sign outer .app WITHOUT --deep
 if command -v codesign >/dev/null; then
   CODESIGN_ID="${MYZIP_CODESIGN_IDENTITY:--}"
   codesign --force --sign "$CODESIGN_ID" "$RES_BIN_DIR/7zz" >/dev/null 2>&1 || true
+  if [[ -d "$HELPER_APP" ]]; then
+    codesign --force --sign "$CODESIGN_ID" "$HELPER_APP" >/dev/null 2>&1 || true
+  fi
   codesign --force --sign "$CODESIGN_ID" "$APP_BUNDLE" >/dev/null 2>&1 || true
   codesign -v --deep --strict "$APP_BUNDLE"
 fi
@@ -129,11 +143,17 @@ if [[ -d "$SIBLING_BUNDLE" ]]; then
     pluginkit -r "$SIBLING_BUNDLE/Contents/PlugIns/MyZipFinderSync.appex" >/dev/null 2>&1 || true
   fi
   if [[ -x "$LSREGISTER" ]]; then
+    if [[ -d "$SIBLING_BUNDLE/Contents/Library/Helpers/MyZipHelper.app" ]]; then
+      "$LSREGISTER" -u "$SIBLING_BUNDLE/Contents/Library/Helpers/MyZipHelper.app" >/dev/null 2>&1 || true
+    fi
     "$LSREGISTER" -u "$SIBLING_BUNDLE" >/dev/null 2>&1 || true
   fi
   rm -rf "$SIBLING_BUNDLE"
 fi
 if [[ -x "$LSREGISTER" ]]; then
+  if [[ -d "$HELPER_APP" ]]; then
+    "$LSREGISTER" -f "$HELPER_APP" >/dev/null 2>&1 || true
+  fi
   "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
@@ -146,4 +166,4 @@ if [[ -d "$APPEX_PATH" ]] && command -v pluginkit >/dev/null; then
 fi
 
 echo "==> Built: $APP_BUNDLE"
-ls -la "$MACOS_DIR" "$RES_BIN_DIR"
+ls -la "$MACOS_DIR" "$RES_BIN_DIR" "$HELPER_APP/Contents/MacOS" 2>/dev/null || ls -la "$MACOS_DIR" "$RES_BIN_DIR"

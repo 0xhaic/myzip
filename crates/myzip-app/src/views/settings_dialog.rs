@@ -10,7 +10,7 @@ use crate::state::{
     ActiveModal, DoubleClickArchiveAction, FinderExtensionState, FinderMenuGroup, FinderMenuItemId,
     SettingsDialogState, SettingsTab, conflict_policy_label, extract_mode_label,
 };
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::{MONO_FONT, Theme, ThemeMode};
 
 /// macOS Preferences Modal (`docs/bandizip-mac-spec.md` §4.3.6).
 pub fn render(
@@ -209,6 +209,8 @@ fn render_general_tab(
         .flex()
         .flex_col()
         .gap(px(14.0))
+        // Default archive tool registration
+        .child(render_default_archive_tool_card(app, theme, cx))
         // Double-click archive default action
         .child(group_card(
             "双击压缩包默认动作",
@@ -380,6 +382,154 @@ fn render_general_tab(
                 )),
             theme,
         ))
+        .into_any_element()
+}
+
+fn render_default_archive_tool_card(
+    app: &MyZipApp,
+    theme: &Theme,
+    cx: &mut Context<MyZipApp>,
+) -> AnyElement {
+    let status = &app.default_archive_tool_status;
+    let is_default = status.is_default;
+    let (badge_fg, badge_bg) = if is_default {
+        (theme.semantic_success, theme.semantic_success_subtle)
+    } else {
+        (theme.semantic_warning, theme.semantic_warning_subtle)
+    };
+    let description = if is_default {
+        "已关联 .zip、.7z、.rar、.tar、.gz、.bz2、.xz、.zst 等常用压缩格式，双击压缩包即可直接按下方默认动作处理。"
+    } else {
+        "将 .zip、.7z、.rar、.tar、.gz、.bz2、.xz、.zst 等常用压缩格式关联到 MyZip，双击压缩包即可直接按下方默认动作处理。"
+    };
+    let matched_hint = if status.total_utis > 0 {
+        format!("已关联 {}/{} 种格式", status.matched_utis, status.total_utis)
+    } else {
+        "尚未检测关联状态".to_string()
+    };
+    let btn_bg = if is_default {
+        theme.accent_primary
+    } else {
+        theme.brand_amber
+    };
+    let btn_hover = if is_default {
+        theme.accent_primary_hover
+    } else {
+        theme.brand_amber_hover
+    };
+
+    div()
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme.bg_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .child(
+                            img(APP_ICON_PNG_PATH)
+                                .size(px(28.0))
+                                .rounded(px(7.0))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("默认压缩工具"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(badge_bg)
+                                        .text_color(badge_fg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(status.label()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_modal)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .text_size(px(10.5))
+                        .font_family(MONO_FONT)
+                        .text_color(theme.text_secondary)
+                        .flex_shrink_0()
+                        .child(SharedString::from(matched_hint)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.0))
+                .text_color(theme.text_secondary)
+                .child(description),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("首次关联时 macOS 可能会弹出系统确认框，请选择「使用 MyZip」。"),
+                )
+                .child(
+                    div()
+                        .id("default-archive-tool-set-btn")
+                        .px(px(12.0))
+                        .py(px(5.5))
+                        .rounded(px(6.0))
+                        .bg(btn_bg)
+                        .text_color(theme.text_on_accent)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(btn_hover))
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.set_as_default_archive_tool(cx);
+                        }))
+                        .child(icon(IconName::CheckCircle, 13.0, theme.text_on_accent))
+                        .child("设为默认压缩工具"),
+                ),
+        )
         .into_any_element()
 }
 

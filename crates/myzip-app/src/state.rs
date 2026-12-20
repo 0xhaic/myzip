@@ -24,6 +24,10 @@ pub const MAX_RECENT_ARCHIVES: usize = 8;
 /// Primary bundle identifier of the MyZip app.
 pub const MYZIP_BUNDLE_ID: &str = "com.myzip.app";
 
+/// Bundle identifier of the embedded background document-handler helper app
+/// (`MyZip.app/Contents/Library/Helpers/MyZipHelper.app`).
+pub const MYZIP_HELPER_BUNDLE_ID: &str = "com.myzip.app.helper";
+
 /// Atomically write `content` to `path` via a sibling temporary file, `sync_all`, and `rename`.
 fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -449,6 +453,75 @@ impl FinderExtensionStatus {
     }
 }
 
+/// Read-only snapshot of whether MyZip (main app or embedded background helper) is the
+/// system default handler for common archive formats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultArchiveToolStatus {
+    /// True when every checked archive UTI resolves to MyZip or its embedded helper.
+    pub is_default: bool,
+    /// True when every checked archive UTI resolves specifically to the embedded helper.
+    pub uses_helper: bool,
+    /// Current default handler bundle identifier for `public.zip-archive`, if known.
+    pub zip_handler: Option<String>,
+    /// Number of checked archive UTIs that resolve to MyZip or its helper.
+    pub matched_utis: usize,
+    /// Number of archive UTIs checked.
+    pub total_utis: usize,
+}
+
+impl Default for DefaultArchiveToolStatus {
+    fn default() -> Self {
+        Self {
+            is_default: false,
+            uses_helper: false,
+            zip_handler: None,
+            matched_utis: 0,
+            total_utis: COMMON_ARCHIVE_UTIS.len(),
+        }
+    }
+}
+
+impl DefaultArchiveToolStatus {
+    /// Read-only check across `COMMON_ARCHIVE_UTIS`; never modifies LaunchServices.
+    pub fn detect() -> Self {
+        let mut matched_utis = 0usize;
+        let mut helper_matched_utis = 0usize;
+        let mut zip_handler: Option<String> = None;
+        let mut total_utis = 0usize;
+        for uti in COMMON_ARCHIVE_UTIS {
+            total_utis += 1;
+            let handler = default_handler_bundle_id_for_content_type(uti);
+            if *uti == "public.zip-archive" {
+                zip_handler = handler.clone();
+            }
+            if let Some(id) = handler.as_deref()
+                && (id.eq_ignore_ascii_case(MYZIP_BUNDLE_ID)
+                    || id.eq_ignore_ascii_case(MYZIP_HELPER_BUNDLE_ID))
+            {
+                matched_utis += 1;
+                if id.eq_ignore_ascii_case(MYZIP_HELPER_BUNDLE_ID) {
+                    helper_matched_utis += 1;
+                }
+            }
+        }
+        Self {
+            is_default: total_utis > 0 && matched_utis == total_utis,
+            uses_helper: total_utis > 0 && helper_matched_utis == total_utis,
+            zip_handler,
+            matched_utis,
+            total_utis,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.is_default {
+            "已是默认压缩工具"
+        } else {
+            "尚未设为默认"
+        }
+    }
+}
+
 /// Action dispatched into MyZip from the Finder Sync Extension via `myzip://finder?...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinderActionRequest {
@@ -461,6 +534,8 @@ pub struct FinderActionRequest {
 pub enum InitialLaunchEvent {
     OpenPath(PathBuf),
     FinderAction(FinderActionRequest),
+    /// Dispatched by the embedded `MyZipHelper.app` via `myzip://double-click?path=...`.
+    DoubleClickArchive(PathBuf),
 }
 
 /// Default action when double-clicking an archive in Finder or opening it from the system.
@@ -755,6 +830,10 @@ mod launch_services {
             in_content_type: CFStringRef,
             in_role: LSRolesMask,
         ) -> CFStringRef;
+        fn LSCopyApplicationURLsForBundleIdentifier(
+            in_bundle_identifier: CFStringRef,
+            out_error: *mut CFErrorRef,
+        ) -> *const c_void;
     }
 
     unsafe extern "C" {
@@ -891,6 +970,24 @@ mod launch_services {
         }
     }
 
+    /// Returns `true` when LaunchServices knows about an application bundle with this identifier.
+    pub(super) fn bundle_is_registered(bundle_id: &str) -> bool {
+        // SAFETY: valid UTF-8 CFString; the returned +1 CFArrayRef (if any) is released.
+        unsafe {
+            let id_cf = cf_string_from_str(bundle_id);
+            if id_cf.is_null() {
+                return false;
+            }
+            let urls = LSCopyApplicationURLsForBundleIdentifier(id_cf, std::ptr::null_mut());
+            CFRelease(id_cf);
+            if urls.is_null() {
+                return false;
+            }
+            CFRelease(urls);
+            true
+        }
+    }
+
     pub(super) fn default_role_handler_for_content_type(content_type: &str) -> Option<String> {
         // SAFETY: valid UTF-8 string; created/received CF objects are released.
         unsafe {
@@ -967,24 +1064,51 @@ pub const COMMON_ARCHIVE_UTIS: &[&str] = &[
     "com.facebook.zstandard-tar-archive",
 ];
 
-/// Register MyZip (`com.myzip.app`) as the default system open handler for common archive UTIs.
-pub fn register_myzip_as_default_archive_handler() -> Result<Vec<&'static str>, String> {
+/// Bundle identifier that should be registered as the default archive handler.
+/// Prefers the embedded background document helper (`com.myzip.app.helper`) when
+/// LaunchServices has it registered; otherwise falls back to the main MyZip app.
+pub fn preferred_archive_handler_bundle_id() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        let mut registered = Vec::with_capacity(COMMON_ARCHIVE_UTIS.len());
-        for uti in COMMON_ARCHIVE_UTIS {
-            let status = launch_services::set_default_role_handler(uti, MYZIP_BUNDLE_ID);
+        if launch_services::bundle_is_registered(MYZIP_HELPER_BUNDLE_ID) {
+            return MYZIP_HELPER_BUNDLE_ID;
+        }
+    }
+    MYZIP_BUNDLE_ID
+}
+
+/// Register `handler_bundle_id` as the default all-role handler for an explicit list of UTIs.
+/// Used by `register_myzip_as_default_archive_handler` and for synthetic-UTI verification
+/// without touching `COMMON_ARCHIVE_UTIS`.
+pub fn register_default_handler_for_utis(
+    utis: &[&str],
+    handler_bundle_id: &str,
+) -> Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut registered = Vec::with_capacity(utis.len());
+        for uti in utis {
+            let status = launch_services::set_default_role_handler(uti, handler_bundle_id);
             if status != 0 {
                 return Err(format!("设置默认打开程序失败：{uti} (OSStatus {status})"));
             }
-            registered.push(*uti);
+            registered.push((*uti).to_string());
         }
         Ok(registered)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (utis, handler_bundle_id);
         Err("当前平台不支持 macOS LaunchServices 默认关联".to_string())
     }
+}
+
+/// Register MyZip (preferring its embedded background helper) as the default system open
+/// handler for common archive UTIs.
+pub fn register_myzip_as_default_archive_handler() -> Result<Vec<&'static str>, String> {
+    let handler_bundle_id = preferred_archive_handler_bundle_id();
+    register_default_handler_for_utis(COMMON_ARCHIVE_UTIS, handler_bundle_id)?;
+    Ok(COMMON_ARCHIVE_UTIS.to_vec())
 }
 
 /// Query the bundle identifier currently registered as default handler for a UTI.
@@ -1023,6 +1147,14 @@ pub fn is_silent_external_file_open(path: &Path) -> bool {
     let prefs = UserPreferences::peek();
     prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
         && is_myzip_default_handler_for_path(path)
+}
+
+/// Returns `true` when a helper-dispatched double-click archive should stay silent
+/// (Smart Extract preference configured for a known archive).
+pub fn is_silent_double_click_archive(path: &Path) -> bool {
+    is_known_archive_path(path)
+        && UserPreferences::peek().double_click_archive_action
+            == DoubleClickArchiveAction::SmartExtract
 }
 
 #[cfg(target_os = "macos")]
@@ -1266,6 +1398,10 @@ pub fn should_silent_launch_with_handler(
                     | FinderMenuItemId::SmartExtract
                     | FinderMenuItemId::ExtractToFolder
             ) && !req.paths.is_empty()
+        }
+        Some(InitialLaunchEvent::DoubleClickArchive(path)) => {
+            is_known_archive_path(path)
+                && prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
         }
         None => false,
     }
@@ -2152,6 +2288,35 @@ pub fn parse_finder_url(raw: &str) -> Option<FinderActionRequest> {
     })
 }
 
+/// Parse a `myzip://double-click?path=<percent-encoded>` URL dispatched by the embedded
+/// background `MyZipHelper.app` when an archive is double-clicked in Finder.
+pub fn parse_double_click_url(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("myzip://")?;
+    let (authority_and_path, query) = rest.split_once('?')?;
+    let host = authority_and_path.split('/').next().unwrap_or_default();
+    if !host.eq_ignore_ascii_case("double-click") {
+        return None;
+    }
+
+    let mut path: Option<PathBuf> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => continue,
+        };
+        if k == "path" {
+            let decoded = percent_decode_query(v);
+            if !decoded.is_empty() {
+                path = Some(PathBuf::from(decoded));
+            }
+        }
+    }
+    path
+}
+
 /// Percent-decode a URL path or query component (preserving `+` literally so filenames with `+` don't break).
 pub fn percent_decode_query(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -2507,6 +2672,47 @@ mod tests {
         );
         assert!(parse_finder_url("myzip://other?action=compress_7z").is_none());
         assert!(parse_finder_url("myzip://finder?action=unknown_action").is_none());
+    }
+
+    #[test]
+    fn parse_double_click_url_decodes_utf8_and_special_characters() {
+        let url = "myzip://double-click?path=%2FUsers%2Ftest%2F%E6%96%87%E6%A1%A3%2Fa%2Bb%26c%23d%25%20e.zip";
+        assert_eq!(
+            parse_double_click_url(url),
+            Some(PathBuf::from("/Users/test/文档/a+b&c#d% e.zip"))
+        );
+        assert_eq!(
+            parse_double_click_url("myzip://double-click?path=%2Ftmp%2Fplain.7z"),
+            Some(PathBuf::from("/tmp/plain.7z"))
+        );
+        assert!(parse_double_click_url("myzip://double-click?path=").is_none());
+        assert!(parse_double_click_url("myzip://double-click?other=1").is_none());
+        assert!(parse_double_click_url("myzip://finder?action=compress_7z").is_none());
+    }
+
+    #[test]
+    fn should_silent_launch_for_double_click_archive_follows_preference() {
+        let mut prefs = UserPreferences::default();
+        let archive = InitialLaunchEvent::DoubleClickArchive(PathBuf::from("/tmp/a.zip"));
+        let plain = InitialLaunchEvent::DoubleClickArchive(PathBuf::from("/tmp/a.txt"));
+
+        assert!(!should_silent_launch_with_handler(
+            Some(&archive),
+            &prefs,
+            |_| false
+        ));
+
+        prefs.double_click_archive_action = DoubleClickArchiveAction::SmartExtract;
+        assert!(should_silent_launch_with_handler(
+            Some(&archive),
+            &prefs,
+            |_| false
+        ));
+        assert!(!should_silent_launch_with_handler(
+            Some(&plain),
+            &prefs,
+            |_| false
+        ));
     }
 
     #[test]
