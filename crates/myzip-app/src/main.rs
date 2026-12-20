@@ -15,8 +15,9 @@ use gpui::{
 use crate::app::MyZipApp;
 use crate::icons::MyZipAssets;
 use crate::state::{
-    FinderActionRequest, InitialLaunchEvent, is_silent_smart_extract_event, parse_finder_url,
-    percent_decode_query,
+    FinderActionRequest, InitialLaunchEvent, default_handler_bundle_id_for_content_type,
+    is_silent_smart_extract_event, parse_finder_url, percent_decode_query,
+    register_myzip_as_default_archive_handler,
 };
 use crate::theme::layout;
 
@@ -87,6 +88,27 @@ fn default_window_options(cx: &App, show: bool) -> WindowOptions {
 }
 
 fn main() {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--set-default-archive-handlers" || arg == "--register-default-handlers")
+    {
+        match register_myzip_as_default_archive_handler() {
+            Ok(utis) => {
+                println!("已将 MyZip 关联为 {} 种常用压缩包格式的默认打开程序：", utis.len());
+                for uti in utis {
+                    let current = default_handler_bundle_id_for_content_type(uti)
+                        .unwrap_or_else(|| "未设置".to_string());
+                    println!("  - {uti} (当前默认处理程序：{current})");
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("关联压缩包默认打开程序失败：{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let cli_event = parse_cli_initial_event();
     let pending_events: Arc<Mutex<Vec<IncomingUrlEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let active_entity: Arc<Mutex<Option<Entity<MyZipApp>>>> = Arc::new(Mutex::new(None));

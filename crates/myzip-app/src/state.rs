@@ -604,6 +604,13 @@ mod launch_services {
             buffer_size: CFIndex,
             encoding: CFStringEncoding,
         ) -> Boolean;
+        fn CFStringCreateWithBytes(
+            allocator: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: Boolean,
+        ) -> CFStringRef;
         fn CFRelease(cf: CFTypeRef);
     }
 
@@ -615,6 +622,15 @@ mod launch_services {
             out_app_ref: *mut c_void,
             out_app_url: *mut CFURLRef,
         ) -> OSStatus;
+        fn LSSetDefaultRoleHandlerForContentType(
+            in_content_type: CFStringRef,
+            in_role: LSRolesMask,
+            in_handler_bundle_id: CFStringRef,
+        ) -> OSStatus;
+        fn LSCopyDefaultRoleHandlerForContentType(
+            in_content_type: CFStringRef,
+            in_role: LSRolesMask,
+        ) -> CFStringRef;
     }
 
     unsafe extern "C" {
@@ -718,6 +734,56 @@ mod launch_services {
         // SAFETY: `bundle` is valid for process lifetime; identifier is not owned.
         cf_string_to_utf8(unsafe { CFBundleGetIdentifier(bundle) })
     }
+
+    fn cf_string_from_str(text: &str) -> CFStringRef {
+        // SAFETY: `text.as_ptr()` is valid for `text.len()` bytes; CFString copies them.
+        unsafe {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                text.as_ptr(),
+                text.len() as CFIndex,
+                CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        }
+    }
+
+    pub(super) fn set_default_role_handler(content_type: &str, bundle_id: &str) -> OSStatus {
+        // SAFETY: valid UTF-8 strings; all created CFStringRefs are released.
+        unsafe {
+            let uti_cf = cf_string_from_str(content_type);
+            if uti_cf.is_null() {
+                return -1;
+            }
+            let bundle_cf = cf_string_from_str(bundle_id);
+            if bundle_cf.is_null() {
+                CFRelease(uti_cf);
+                return -1;
+            }
+            let status = LSSetDefaultRoleHandlerForContentType(uti_cf, LS_ROLES_ALL, bundle_cf);
+            CFRelease(bundle_cf);
+            CFRelease(uti_cf);
+            status
+        }
+    }
+
+    pub(super) fn default_role_handler_for_content_type(content_type: &str) -> Option<String> {
+        // SAFETY: valid UTF-8 string; created/received CF objects are released.
+        unsafe {
+            let uti_cf = cf_string_from_str(content_type);
+            if uti_cf.is_null() {
+                return None;
+            }
+            let handler_cf = LSCopyDefaultRoleHandlerForContentType(uti_cf, LS_ROLES_ALL);
+            CFRelease(uti_cf);
+            if handler_cf.is_null() {
+                return None;
+            }
+            let id = cf_string_to_utf8(handler_cf);
+            CFRelease(handler_cf);
+            id
+        }
+    }
 }
 
 /// Return the bundle identifier of the system default application for `path`, if known.
@@ -757,6 +823,57 @@ pub fn bundle_ids_match(default_handler_id: Option<&str>, current_app_id: &str) 
 pub fn is_myzip_default_handler_for_path(path: &Path) -> bool {
     let default_id = default_handler_bundle_id_for_path(path);
     bundle_ids_match(default_id.as_deref(), &myzip_bundle_identifier())
+}
+
+/// Common archive UTIs associated with MyZip as the system default handler.
+pub const COMMON_ARCHIVE_UTIS: &[&str] = &[
+    "public.zip-archive",
+    "com.pkware.zip-archive",
+    "org.7-zip.7-zip-archive",
+    "com.rarlab.rar-archive",
+    "public.tar-archive",
+    "org.gnu.gnu-zip-archive",
+    "org.gnu.gnu-zip-tar-archive",
+    "public.bzip2-archive",
+    "public.tar-bzip2-archive",
+    "org.bzip.bzip2-tar-archive",
+    "org.tukaani.xz-archive",
+    "org.tukaani.tar-xz-archive",
+    "com.facebook.zstandard-archive",
+    "com.facebook.zstandard-tar-archive",
+];
+
+/// Register MyZip (`com.myzip.app`) as the default system open handler for common archive UTIs.
+pub fn register_myzip_as_default_archive_handler() -> Result<Vec<&'static str>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut registered = Vec::with_capacity(COMMON_ARCHIVE_UTIS.len());
+        for uti in COMMON_ARCHIVE_UTIS {
+            let status = launch_services::set_default_role_handler(uti, MYZIP_BUNDLE_ID);
+            if status != 0 {
+                return Err(format!("设置默认打开程序失败：{uti} (OSStatus {status})"));
+            }
+            registered.push(*uti);
+        }
+        Ok(registered)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("当前平台不支持 macOS LaunchServices 默认关联".to_string())
+    }
+}
+
+/// Query the bundle identifier currently registered as default handler for a UTI.
+pub fn default_handler_bundle_id_for_content_type(content_type: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        launch_services::default_role_handler_for_content_type(content_type)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = content_type;
+        None
+    }
 }
 
 /// Pure check for silent Smart Extract launch: opening a known archive externally while the
@@ -1757,6 +1874,21 @@ mod tests {
         // Smoke-check the LaunchServices helper never panics on valid/invalid paths.
         let _ = default_handler_bundle_id_for_path(Path::new("/tmp/__myzip_default_handler_probe__.zip"));
         let _ = is_myzip_default_handler_for_path(Path::new(""));
+    }
+
+    #[test]
+    fn common_archive_utis_are_unique_and_role_handler_query_does_not_panic() {
+        assert!(COMMON_ARCHIVE_UTIS.contains(&"public.zip-archive"));
+        assert!(COMMON_ARCHIVE_UTIS.contains(&"org.7-zip.7-zip-archive"));
+        assert!(COMMON_ARCHIVE_UTIS.contains(&"com.rarlab.rar-archive"));
+        assert!(COMMON_ARCHIVE_UTIS.contains(&"com.facebook.zstandard-archive"));
+        assert!(COMMON_ARCHIVE_UTIS.contains(&"com.facebook.zstandard-tar-archive"));
+
+        let unique: HashSet<&str> = COMMON_ARCHIVE_UTIS.iter().copied().collect();
+        assert_eq!(unique.len(), COMMON_ARCHIVE_UTIS.len());
+
+        let _ = default_handler_bundle_id_for_content_type("public.zip-archive");
+        let _ = default_handler_bundle_id_for_content_type("");
     }
 
     #[test]

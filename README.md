@@ -86,6 +86,9 @@ pluginkit -r "$(pwd)/target/release/MyZip.app/Contents/PlugIns/MyZipFinderSync.a
 "$LSREG" -f /Applications/MyZip.app
 pluginkit -a /Applications/MyZip.app/Contents/PlugIns/MyZipFinderSync.appex
 pluginkit -e use -i com.myzip.app.FinderSync
+
+# 将常用压缩格式（zip / 7z / rar / tar / gz / bz2 / xz / zst 等）设为 MyZip 默认打开程序
+./scripts/set-default-handlers.sh
 ```
 
 > 也可直接在启动后的 MyZip 内打开 **偏好设置（`⌘,`）→ 右键菜单** 一键启用/停用或跳转「系统设置 → 访达扩展」管理扩展。
