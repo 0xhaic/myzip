@@ -10,9 +10,9 @@ use gpui::{
     Render, SharedString, Styled, Window, div, point, px,
 };
 use myzip_core::{
-    ArchiveError, ArchiveFormat, ArchiveService, CancelToken, CompressOptions, ConflictPolicy,
-    DEFAULT_PREVIEW_MAX_BYTES, ExtractMode, ExtractOptions, ProgressEvent, SortColumn,
-    SortDirection,
+    ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveService, CancelToken, CompressOptions,
+    ConflictPolicy, DEFAULT_PREVIEW_MAX_BYTES, ExtractMode, ExtractOptions, ProgressEvent,
+    SortColumn, SortDirection, detect_extract_conflicts,
 };
 
 use crate::icons::{IconName, icon};
@@ -24,14 +24,14 @@ use crate::menus::{
     ViewModeFlat, ViewModeTree,
 };
 use crate::state::{
-    ActiveModal, AppView, BrowseViewMode, CompressDialogState, ContextMenuState,
-    DeleteConfirmState, DragHoverState, ExtractDialogState, FINDER_EXTENSION_BUNDLE_ID,
-    FinderActionRequest, FinderExtensionState, FinderExtensionStatus, FinderMenuItemId,
-    InfoDialogMode, InitialLaunchEvent, OpenArchiveState, PasswordDialogState, PasswordPurpose,
-    PreviewPaneState, ProgressSheetState, SettingsDialogState, TextFieldId, ToastKind,
-    ToastNotification, UserPreferences, build_temp_open_dir, default_downloads_dir, expand_tilde,
-    friendly_error_message, is_known_archive_path, shorten_home_path, unique_archive_output_path,
-    validate_extracted_open_file,
+    ActiveModal, AppView, BrowseViewMode, CompressDialogState, ConflictDialogState,
+    ContextMenuState, DeleteConfirmState, DragHoverState, ExtractDialogState,
+    FINDER_EXTENSION_BUNDLE_ID, FinderActionRequest, FinderExtensionState, FinderExtensionStatus,
+    FinderMenuItemId, InfoDialogMode, InitialLaunchEvent, OpenArchiveState, PasswordDialogState,
+    PasswordPurpose, PreviewPaneState, ProgressSheetState, SettingsDialogState, TextFieldId,
+    ToastKind, ToastNotification, UserPreferences, build_temp_open_dir, default_downloads_dir,
+    expand_tilde, friendly_error_message, is_known_archive_path, shorten_home_path,
+    unique_archive_output_path, validate_extracted_open_file,
 };
 use crate::theme::{Theme, UI_FONT};
 use crate::views;
@@ -41,6 +41,16 @@ enum PostOpenAction {
     None,
     OpenExtractDialog,
     RunTestArchive,
+}
+
+/// 一次「智能解压」请求：解压前先检测目标位置同名文件冲突。
+struct SmartExtractJob {
+    archive_path: PathBuf,
+    selected_paths: Option<Vec<String>>,
+    password: Option<String>,
+    reveal_in_finder: bool,
+    /// 当前正在浏览该压缩包时可直接复用已加载的条目，避免重复列目录。
+    preloaded_entries: Option<Vec<ArchiveEntry>>,
 }
 
 /// Root GPUI view and controller for the MyZip macOS application window.
@@ -1114,50 +1124,213 @@ impl MyZipApp {
         let Some(ref archive) = self.archive else {
             return;
         };
-        let archive_path = archive.path.clone();
-        let destination = archive_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(crate::state::default_downloads_dir()));
         let selected = if archive.selected_count() > 0 {
             Some(archive.selected_paths_sorted())
         } else {
             None
         };
-        let options = ExtractOptions {
-            destination,
-            mode: ExtractMode::SmartAuto,
-            conflict_policy: self.preferences.default_conflict_policy,
+        let job = SmartExtractJob {
+            archive_path: archive.path.clone(),
             selected_paths: selected,
             password: archive.cached_password.clone(),
-            exclude_macos_junk: self.preferences.exclude_macos_junk,
-            preserve_paths: true,
-            validate_paths: true,
+            reveal_in_finder: self.preferences.reveal_after_extract,
+            preloaded_entries: Some(archive.entries.clone()),
         };
-        let reveal = self.preferences.reveal_after_extract;
-        self.run_extract(archive_path, options, reveal, true, cx);
+        self.begin_smart_extract(job, cx);
     }
 
     pub fn trigger_smart_extract_path(&mut self, archive_path: PathBuf, cx: &mut Context<Self>) {
         if self.is_task_running() {
             return;
         }
-        let destination = archive_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(crate::state::default_downloads_dir()));
-        let options = ExtractOptions {
-            destination,
-            mode: ExtractMode::SmartAuto,
-            conflict_policy: self.preferences.default_conflict_policy,
+        let job = SmartExtractJob {
+            archive_path,
             selected_paths: None,
             password: None,
-            exclude_macos_junk: self.preferences.exclude_macos_junk,
+            reveal_in_finder: self.preferences.reveal_after_extract,
+            preloaded_entries: None,
+        };
+        self.begin_smart_extract(job, cx);
+    }
+
+    /// 智能解压统一入口：先在后台检测目标位置同名文件冲突。
+    /// 无冲突直接解压（零打扰），有冲突弹出「覆盖 / 跳过」确认弹窗，加密文件头先走密码弹窗。
+    fn begin_smart_extract(&mut self, job: SmartExtractJob, cx: &mut Context<Self>) {
+        let Some(service) = self.require_service(cx) else {
+            self.pending_extract_queue.clear();
+            return;
+        };
+        let dest_dir = job
+            .archive_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(default_downloads_dir()));
+        let exclude_junk = self.preferences.exclude_macos_junk;
+        let archive_name = job
+            .archive_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+
+        self.active_text_field = None;
+        self.modal = Some(ActiveModal::Progress(ProgressSheetState {
+            title: format!("正在检查 {archive_name} 的解压目标位置…"),
+            is_smart_extract: true,
+            phase: Some(myzip_core::ProgressPhase::Listing),
+            percent: 0.0,
+            indeterminate: true,
+            current_file: None,
+            processed_items: None,
+            started_at: Instant::now(),
+            cancelling: false,
+            cancel_token: CancelToken::new(),
+        }));
+        cx.notify();
+
+        let path_bg = job.archive_path.clone();
+        let password_bg = job.password.clone();
+        let selected_bg = job.selected_paths.clone();
+        let dest_bg = dest_dir.clone();
+        let preloaded = job.preloaded_entries.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let entries = match preloaded {
+                        Some(entries) => entries,
+                        None => service.list_archive(&path_bg, password_bg.as_deref())?.entries,
+                    };
+                    Ok::<_, ArchiveError>(detect_extract_conflicts(
+                        &path_bg,
+                        &entries,
+                        &dest_bg,
+                        ExtractMode::SmartAuto,
+                        selected_bg.as_deref(),
+                        exclude_junk,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                // 用户在检查期间点了取消：放弃本次解压及后续队列。
+                if matches!(&app.modal, Some(ActiveModal::Progress(p)) if p.cancelling) {
+                    app.modal = None;
+                    app.pending_extract_queue.clear();
+                    cx.notify();
+                    return;
+                }
+                app.modal = None;
+
+                match result {
+                    Ok((decision, conflicts)) => {
+                        if conflicts.is_empty() {
+                            app.launch_smart_extract(
+                                job.archive_path,
+                                dest_dir,
+                                job.selected_paths,
+                                job.password,
+                                app.preferences.default_conflict_policy,
+                                exclude_junk,
+                                job.reveal_in_finder,
+                                cx,
+                            );
+                        } else {
+                            let remaining_archives = std::mem::take(&mut app.pending_extract_queue)
+                                .into_iter()
+                                .map(|(path, _)| path)
+                                .collect();
+                            app.modal = Some(ActiveModal::Conflict(ConflictDialogState {
+                                archive_path: job.archive_path,
+                                archive_name,
+                                dest_dir,
+                                target_output_dir: decision.target_dir,
+                                conflicts,
+                                selected_paths: job.selected_paths,
+                                password: job.password,
+                                reveal_in_finder: job.reveal_in_finder,
+                                exclude_macos_junk: exclude_junk,
+                                remaining_archives,
+                            }));
+                            cx.activate(true);
+                            cx.notify();
+                        }
+                    }
+                    Err(err @ (ArchiveError::EncryptedHeaderNeedsPassword
+                    | ArchiveError::WrongPassword)) => {
+                        let wrong = matches!(err, ArchiveError::WrongPassword);
+                        app.show_password_dialog(
+                            PasswordPurpose::SmartExtractUnlock {
+                                archive_path: job.archive_path,
+                                selected_paths: job.selected_paths,
+                                reveal_in_finder: job.reveal_in_finder,
+                            },
+                            archive_name.clone(),
+                            format!("解压「{archive_name}」需要输入密码"),
+                            wrong.then(|| "密码错误，请核对后重新输入。".to_string()),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.pending_extract_queue.clear();
+                        app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 以指定冲突策略真正执行智能解压。
+    #[allow(clippy::too_many_arguments)]
+    fn launch_smart_extract(
+        &mut self,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        selected_paths: Option<Vec<String>>,
+        password: Option<String>,
+        conflict_policy: ConflictPolicy,
+        exclude_macos_junk: bool,
+        reveal_in_finder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let options = ExtractOptions {
+            destination: dest_dir,
+            mode: ExtractMode::SmartAuto,
+            conflict_policy,
+            selected_paths,
+            password,
+            exclude_macos_junk,
             preserve_paths: true,
             validate_paths: true,
         };
-        let reveal = self.preferences.reveal_after_extract;
-        self.run_extract(archive_path, options, reveal, true, cx);
+        self.run_extract(archive_path, options, reveal_in_finder, true, cx);
+    }
+
+    /// 冲突弹窗「覆盖 / 跳过已存在」的回调：关闭弹窗并按所选策略立即智能解压。
+    pub fn resolve_conflict_dialog(&mut self, policy: ConflictPolicy, cx: &mut Context<Self>) {
+        let Some(ActiveModal::Conflict(dialog)) = self.modal.take() else {
+            return;
+        };
+        self.active_text_field = None;
+        // 访达多选场景：后续压缩包继续按同样的智能解压流程逐个处理。
+        self.pending_extract_queue = dialog
+            .remaining_archives
+            .into_iter()
+            .map(|p| (p, ExtractMode::SmartAuto))
+            .collect();
+        let reveal = dialog.reveal_in_finder && self.pending_extract_queue.is_empty();
+        self.launch_smart_extract(
+            dialog.archive_path,
+            dialog.dest_dir,
+            dialog.selected_paths,
+            dialog.password,
+            policy,
+            dialog.exclude_macos_junk,
+            reveal,
+            cx,
+        );
     }
 
     pub fn open_extract_dialog(&mut self, selected_only: bool, cx: &mut Context<Self>) {
@@ -2205,6 +2378,22 @@ impl MyZipApp {
                     self.open_entry_with_default_app(entry_path, Some(pw), cx);
                 }
             }
+            PasswordPurpose::SmartExtractUnlock {
+                archive_path,
+                selected_paths,
+                reveal_in_finder,
+            } => {
+                self.begin_smart_extract(
+                    SmartExtractJob {
+                        archive_path,
+                        selected_paths,
+                        password: Some(pw),
+                        reveal_in_finder,
+                        preloaded_entries: None,
+                    },
+                    cx,
+                );
+            }
             PasswordPurpose::AddEntries {
                 archive_path,
                 sources,
@@ -2240,6 +2429,8 @@ impl MyZipApp {
         self.active_text_field = None;
         self.text_field_select_all = false;
         self.pending_post_open = PostOpenAction::None;
+        // 取消密码/冲突弹窗时同时放弃访达多选的后续解压队列。
+        self.pending_extract_queue.clear();
         cx.notify();
     }
 
@@ -2512,6 +2703,20 @@ impl MyZipApp {
             return;
         }
         let (archive_path, mode) = self.pending_extract_queue.remove(0);
+        let reveal = self.preferences.reveal_after_extract && self.pending_extract_queue.is_empty();
+        if mode == ExtractMode::SmartAuto {
+            self.begin_smart_extract(
+                SmartExtractJob {
+                    archive_path,
+                    selected_paths: None,
+                    password: None,
+                    reveal_in_finder: reveal,
+                    preloaded_entries: None,
+                },
+                cx,
+            );
+            return;
+        }
         let destination = archive_path
             .parent()
             .map(Path::to_path_buf)
@@ -2526,14 +2731,7 @@ impl MyZipApp {
             preserve_paths: true,
             validate_paths: true,
         };
-        let reveal = self.preferences.reveal_after_extract && self.pending_extract_queue.is_empty();
-        self.run_extract(
-            archive_path,
-            options,
-            reveal,
-            mode == ExtractMode::SmartAuto,
-            cx,
-        );
+        self.run_extract(archive_path, options, reveal, false, cx);
     }
 
     fn run_quick_compress(
@@ -3221,6 +3419,9 @@ impl Render for MyZipApp {
         };
 
         let modal_layer = self.modal.clone().map(|modal| match modal {
+            ActiveModal::Conflict(ref d) => {
+                views::conflict_dialog::render(self, d, &theme, window, cx)
+            }
             ActiveModal::Extract(ref d) => views::extract_dialog::render(self, d, &theme, window, cx),
             ActiveModal::Compress(ref d) => views::compress_dialog::render(self, d, &theme, window, cx),
             ActiveModal::Password(ref d) => views::password_dialog::render(self, d, &theme, window, cx),

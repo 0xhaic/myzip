@@ -889,6 +889,12 @@ pub enum PasswordPurpose {
         archive_path: PathBuf,
         entry_path: String,
     },
+    /// 智能解压前需解锁（加密文件头）才能检测目标位置冲突。
+    SmartExtractUnlock {
+        archive_path: PathBuf,
+        selected_paths: Option<Vec<String>>,
+        reveal_in_finder: bool,
+    },
     AddEntries {
         archive_path: PathBuf,
         sources: Vec<PathBuf>,
@@ -967,9 +973,40 @@ pub struct DeleteConfirmState {
     pub entry_paths: Vec<String>,
 }
 
+/// 智能解压前检测到目标位置已有同名文件时的「覆盖 / 跳过」确认弹窗状态。
+#[derive(Clone)]
+pub struct ConflictDialogState {
+    pub archive_path: PathBuf,
+    pub archive_name: String,
+    /// 用户选择的解压目标目录（通常为压缩包所在目录）。
+    pub dest_dir: PathBuf,
+    /// 智能解压规划出的实际落盘目录（可能为 `dest_dir/<压缩包名>`）。
+    pub target_output_dir: PathBuf,
+    pub conflicts: Vec<myzip_core::ExtractConflict>,
+    pub selected_paths: Option<Vec<String>>,
+    /// 会话内存中的密码，绝不落盘、不进日志。
+    pub password: Option<String>,
+    pub reveal_in_finder: bool,
+    pub exclude_macos_junk: bool,
+    /// 访达多选智能解压时，后续待处理的压缩包队列。
+    pub remaining_archives: Vec<PathBuf>,
+}
+
+impl fmt::Debug for ConflictDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConflictDialogState")
+            .field("archive_path", &self.archive_path)
+            .field("dest_dir", &self.dest_dir)
+            .field("conflicts_len", &self.conflicts.len())
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Currently active modal sheet / dialog (at most one at a time).
 #[derive(Clone)]
 pub enum ActiveModal {
+    Conflict(ConflictDialogState),
     Extract(ExtractDialogState),
     Compress(CompressDialogState),
     Password(PasswordDialogState),

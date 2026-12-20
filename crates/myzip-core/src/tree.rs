@@ -1,7 +1,8 @@
 use crate::models::{
-    ArchiveEntry, ExtractMode, SmartExtractDecision, SmartExtractReason, SortColumn, SortDirection,
+    ArchiveEntry, ExtractConflict, ExtractMode, SmartExtractDecision, SmartExtractReason,
+    SortColumn, SortDirection,
 };
-use crate::security::{is_macos_junk, split_stem_and_ext};
+use crate::security::{is_macos_junk, split_stem_and_ext, validate_entry_path};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -667,6 +668,65 @@ pub fn analyze_smart_extract(
     }
 }
 
+/// Pre-scan target extraction paths against disk to detect existing files or symlinks
+/// before running extraction, so the UI can prompt the user to overwrite or skip.
+pub fn detect_extract_conflicts(
+    archive_path: &Path,
+    entries: &[ArchiveEntry],
+    dest_dir: &Path,
+    mode: ExtractMode,
+    selected_paths: Option<&[String]>,
+    exclude_macos_junk: bool,
+) -> (SmartExtractDecision, Vec<ExtractConflict>) {
+    let decision = analyze_smart_extract(archive_path, entries, dest_dir, mode);
+
+    let normalized_selection: Option<Vec<String>> = selected_paths.map(|paths| {
+        paths
+            .iter()
+            .filter_map(|p| validate_entry_path(p).ok())
+            .collect()
+    });
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut conflicts: Vec<ExtractConflict> = Vec::new();
+
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let Ok(rel_path) = validate_entry_path(&entry.path) else {
+            continue;
+        };
+        if exclude_macos_junk && is_macos_junk(&rel_path) {
+            continue;
+        }
+        if let Some(ref selected) = normalized_selection {
+            let matched = selected.iter().any(|sel| {
+                rel_path == *sel || rel_path.starts_with(&format!("{sel}/"))
+            });
+            if !matched {
+                continue;
+            }
+        }
+        if !seen.insert(rel_path.clone()) {
+            continue;
+        }
+
+        let target_path = decision.target_dir.join(&rel_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+            conflicts.push(ExtractConflict {
+                entry_path: rel_path,
+                target_path,
+                archive_size: entry.size,
+                existing_size: meta.is_file().then_some(meta.len()),
+            });
+        }
+    }
+
+    conflicts.sort_by(|a, b| a.entry_path.cmp(&b.entry_path));
+    (decision, conflicts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +838,112 @@ mod tests {
         assert!(dec3.create_subfolder);
         assert_eq!(dec3.target_dir, dest.join("report_pack"));
         assert_eq!(dec3.reason, SmartExtractReason::SingleRootFile);
+    }
+
+    #[test]
+    fn detect_conflicts_single_root_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        std::fs::create_dir_all(dest.join("MyApp/src")).unwrap();
+        std::fs::write(dest.join("MyApp/README.md"), b"old readme").unwrap();
+        std::fs::write(dest.join("MyApp/.DS_Store"), b"junk").unwrap();
+
+        let entries = vec![
+            mk_entry("MyApp", true, 0, None),
+            mk_entry("MyApp/README.md", false, 256, None),
+            mk_entry("MyApp/src/main.rs", false, 512, None),
+            mk_entry("MyApp/.DS_Store", false, 16, None),
+        ];
+
+        let (dec, conflicts) = detect_extract_conflicts(
+            Path::new("/tmp/MyApp.zip"),
+            &entries,
+            dest,
+            ExtractMode::SmartAuto,
+            None,
+            true,
+        );
+        assert_eq!(dec.reason, SmartExtractReason::SingleRootFolder);
+        assert_eq!(dec.target_dir, dest);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entry_path, "MyApp/README.md");
+        assert_eq!(conflicts[0].target_path, dest.join("MyApp/README.md"));
+        assert_eq!(conflicts[0].archive_size, 256);
+        assert_eq!(conflicts[0].existing_size, Some(10));
+
+        // Selected subset excluding conflicting file -> no conflicts
+        let sel = vec!["MyApp/src".to_string()];
+        let (_, sel_conflicts) = detect_extract_conflicts(
+            Path::new("/tmp/MyApp.zip"),
+            &entries,
+            dest,
+            ExtractMode::SmartAuto,
+            Some(&sel),
+            true,
+        );
+        assert!(sel_conflicts.is_empty());
+
+        // Unsafe entry paths are safely ignored during conflict pre-scan
+        let unsafe_entries = vec![mk_entry("../outside.txt", false, 8, None)];
+        let (_, unsafe_conflicts) = detect_extract_conflicts(
+            Path::new("/tmp/evil.zip"),
+            &unsafe_entries,
+            dest,
+            ExtractMode::Direct,
+            None,
+            true,
+        );
+        assert!(unsafe_conflicts.is_empty());
+    }
+
+    #[test]
+    fn detect_conflicts_multi_root_subfolder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path();
+        std::fs::create_dir_all(dest.join("bundle/sub")).unwrap();
+        std::fs::write(dest.join("bundle/b.txt"), b"12345").unwrap();
+        std::fs::write(dest.join("bundle/sub/a.txt"), b"xy").unwrap();
+
+        let entries = vec![
+            mk_entry("b.txt", false, 100, None),
+            mk_entry("sub/a.txt", false, 200, None),
+            mk_entry("c.txt", false, 300, None),
+        ];
+
+        let (dec, conflicts) = detect_extract_conflicts(
+            Path::new("/tmp/bundle.tar.gz"),
+            &entries,
+            dest,
+            ExtractMode::SmartAuto,
+            None,
+            true,
+        );
+        assert_eq!(dec.reason, SmartExtractReason::MultipleTopLevelEntries);
+        assert_eq!(dec.target_dir, dest.join("bundle"));
+        assert_eq!(conflicts.len(), 2);
+        // Sorted by entry_path
+        assert_eq!(conflicts[0].entry_path, "b.txt");
+        assert_eq!(conflicts[0].existing_size, Some(5));
+        assert_eq!(conflicts[1].entry_path, "sub/a.txt");
+        assert_eq!(conflicts[1].existing_size, Some(2));
+    }
+
+    #[test]
+    fn detect_conflicts_none_when_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = vec![
+            mk_entry("a.txt", false, 10, None),
+            mk_entry("b.txt", false, 20, None),
+        ];
+        let (dec, conflicts) = detect_extract_conflicts(
+            Path::new("/tmp/fresh.7z"),
+            &entries,
+            tmp.path(),
+            ExtractMode::SmartAuto,
+            None,
+            true,
+        );
+        assert!(dec.create_subfolder);
+        assert!(conflicts.is_empty());
     }
 }

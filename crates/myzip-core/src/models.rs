@@ -500,6 +500,15 @@ pub struct SmartExtractDecision {
     pub reason: SmartExtractReason,
 }
 
+/// Existing file/symlink conflict detected prior to extracting an archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractConflict {
+    pub entry_path: String,
+    pub target_path: PathBuf,
+    pub archive_size: u64,
+    pub existing_size: Option<u64>,
+}
+
 /// Final outcome of an extraction operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractResult {

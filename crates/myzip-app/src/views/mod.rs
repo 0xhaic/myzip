@@ -10,6 +10,7 @@ pub mod toolbar;
 
 // Owned by `ui-dialogs`
 pub mod compress_dialog;
+pub mod conflict_dialog;
 pub mod extract_dialog;
 pub mod info_dialog;
 pub mod password_dialog;
