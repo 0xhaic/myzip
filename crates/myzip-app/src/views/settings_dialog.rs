@@ -596,11 +596,8 @@ fn render_finder_menu_tab(
         FinderExtensionState::Unknown => ("状态未知", theme.text_muted, theme.bg_modal),
     };
 
-    let status_detail = if status.detail.trim().is_empty() {
-        "在访达中右键文件或文件夹，展开「MyZip ▸」子菜单即可一键压缩或解压。".to_string()
-    } else {
-        status.detail.clone()
-    };
+    let capability_desc = "在访达中右键文件或文件夹可使用「MyZip ▸」菜单，同时在访达窗口右上角工具栏显示 MyZip 下拉按钮。单一扩展开关同时控制右键菜单与工具栏按钮。";
+    let status_detail = status.detail.trim().to_string();
 
     div()
         .flex()
@@ -651,7 +648,7 @@ fn render_finder_menu_tab(
                                                         .text_size(px(13.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.text_primary)
-                                                        .child("访达右键「MyZip ▸」扩展"),
+                                                        .child("访达扩展（右键菜单与工具栏）"),
                                                 )
                                                 .child(
                                                     div()
@@ -667,11 +664,18 @@ fn render_finder_menu_tab(
                                         )
                                         .child(
                                             div()
-                                                .truncate()
                                                 .text_size(px(11.5))
+                                                .line_height(px(16.0))
                                                 .text_color(theme.text_secondary)
-                                                .child(SharedString::from(status_detail)),
-                                        ),
+                                                .child(capability_desc),
+                                        )
+                                        .children((!status_detail.is_empty()).then(|| {
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from(status_detail))
+                                        })),
                                 ),
                         ),
                 )
@@ -681,6 +685,25 @@ fn render_finder_menu_tab(
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("finder-ext-restart-finder-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(theme.accent_primary_subtle)
+                                .border_1()
+                                .border_color(theme.accent_primary)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.restart_finder_to_reload_extension(cx);
+                                }))
+                                .child("重启访达"),
+                        )
                         .child(if is_ext_enabled {
                             div()
                                 .id("finder-ext-disable-btn")
@@ -763,7 +786,7 @@ fn render_finder_menu_tab(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
-                        .child("提示：若访达暂未出现子菜单，可在「系统设置 → 通用 → 登录项与扩展 → 访达扩展」中开启 MyZip。"),
+                        .child("提示：若工具栏按钮或右键菜单未显示：1) 确认扩展状态为「已启用」；2) 点击「重启访达」刷新工具栏；3) 若窗口较窄图标可能折叠在「»」中，可拉宽窗口或在访达「显示 → 自定工具栏…」中添加 MyZip。"),
                 ),
         )
         // 2. Quick batch actions bar

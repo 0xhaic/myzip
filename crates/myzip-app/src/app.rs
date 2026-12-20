@@ -2710,6 +2710,61 @@ impl MyZipApp {
         .detach();
     }
 
+    /// 重启访达以重新加载 `MyZipFinderSync.appex` 的右键菜单与工具栏按钮。
+    pub fn restart_finder_to_reload_extension(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match Command::new("/usr/bin/killall").arg("Finder").output() {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            // Finder not running is harmless; system relaunches it on demand.
+                            if stderr.is_empty()
+                                || stderr
+                                    .to_ascii_lowercase()
+                                    .contains("no matching processes")
+                            {
+                                Ok(())
+                            } else {
+                                Err(stderr)
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
+
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => {
+                        app.push_toast(
+                            ToastKind::Success,
+                            "已重启访达，右键菜单与工具栏按钮已重新加载",
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(detail) => {
+                        app.push_toast(
+                            ToastKind::Error,
+                            format!("重启访达失败：{detail}"),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                app.refresh_finder_extension_status(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Execute an action triggered by `MyZipFinderSync.appex` via `myzip://finder?...`.
     pub fn handle_finder_action(&mut self, req: FinderActionRequest, cx: &mut Context<Self>) {
         if self.is_task_running() {
