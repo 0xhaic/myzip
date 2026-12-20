@@ -552,6 +552,21 @@ impl UserPreferences {
     }
 }
 
+/// Pure check for silent Smart Extract launch: opening a known archive externally while the
+/// user has configured double-click to run Smart Extract directly.
+pub fn should_silent_launch(
+    event: Option<&InitialLaunchEvent>,
+    prefs: &UserPreferences,
+) -> bool {
+    matches!(event, Some(InitialLaunchEvent::OpenPath(path)) if is_known_archive_path(path))
+        && prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+}
+
+/// Returns `true` when the app is cold-launched to silently smart-extract an archive.
+pub fn is_silent_smart_extract_event(event: Option<&InitialLaunchEvent>) -> bool {
+    should_silent_launch(event, &UserPreferences::load())
+}
+
 /// Right-click context menu overlay state for the file table.
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
@@ -1477,6 +1492,26 @@ pub fn unique_archive_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_silent_launch_matches_only_external_smart_extract_archives() {
+        use myzip_core::ExtractMode;
+
+        let mut prefs = UserPreferences {
+            default_extract_mode: ExtractMode::SmartAuto,
+            ..UserPreferences::default()
+        };
+        let archive_event = InitialLaunchEvent::OpenPath(PathBuf::from("/tmp/demo.7z"));
+        let plain_file_event = InitialLaunchEvent::OpenPath(PathBuf::from("/tmp/notes.txt"));
+
+        // Default OpenInMyZip -> never silent.
+        assert!(!should_silent_launch(Some(&archive_event), &prefs));
+
+        prefs.double_click_archive_action = DoubleClickArchiveAction::SmartExtract;
+        assert!(should_silent_launch(Some(&archive_event), &prefs));
+        assert!(!should_silent_launch(Some(&plain_file_event), &prefs));
+        assert!(!should_silent_launch(None, &prefs));
+    }
 
     #[test]
     fn parse_finder_url_handles_multiple_utf8_paths() {

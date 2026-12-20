@@ -14,7 +14,10 @@ use gpui::{
 
 use crate::app::MyZipApp;
 use crate::icons::MyZipAssets;
-use crate::state::{FinderActionRequest, InitialLaunchEvent, parse_finder_url, percent_decode_query};
+use crate::state::{
+    FinderActionRequest, InitialLaunchEvent, is_silent_smart_extract_event, parse_finder_url,
+    percent_decode_query,
+};
 use crate::theme::layout;
 
 #[derive(Debug, Clone)]
@@ -57,7 +60,7 @@ fn parse_incoming_url(raw: &str) -> Option<IncomingUrlEvent> {
     }
 }
 
-fn default_window_options(cx: &App) -> WindowOptions {
+fn default_window_options(cx: &App, show: bool) -> WindowOptions {
     let bounds = Bounds::centered(
         None,
         size(
@@ -77,6 +80,8 @@ fn default_window_options(cx: &App) -> WindowOptions {
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.0), px(10.0))),
         }),
+        show,
+        focus: show,
         ..WindowOptions::default()
     }
 }
@@ -104,11 +109,12 @@ fn main() {
         let _ = (&entity_for_urls, &foreground);
     });
 
-    // Re-open window when clicking Dock icon after closing all windows.
+    // Re-open window when clicking Dock icon after closing all windows, or surface a hidden window.
     let entity_for_reopen = active_entity.clone();
     app.on_reopen(move |cx: &mut App| {
-        if cx.windows().is_empty() {
-            let options = default_window_options(cx);
+        let windows = cx.windows();
+        if windows.is_empty() {
+            let options = default_window_options(cx, true);
             let entity_slot = entity_for_reopen.clone();
             cx.spawn(async move |cx| {
                 let _ = cx
@@ -122,6 +128,12 @@ fn main() {
                     .await;
             })
             .detach();
+        } else {
+            for handle in windows {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
         }
         cx.activate(true);
     });
@@ -129,7 +141,6 @@ fn main() {
     app.run(move |cx: &mut App| {
         menus::register_keybindings(cx);
         menus::install_menus(cx);
-        cx.activate(true);
 
         let initial_event = cli_event.or_else(|| {
             pending_events.lock().ok().and_then(|mut q| {
@@ -148,12 +159,18 @@ fn main() {
             })
         });
 
-        let options = default_window_options(cx);
+        let silent_launch = is_silent_smart_extract_event(initial_event.as_ref());
+        if !silent_launch {
+            cx.activate(true);
+        }
+
+        let options = default_window_options(cx, !silent_launch);
         let entity_slot = active_entity.clone();
+        let entity_for_drain = entity_slot.clone();
         let pending_drain = pending_events.clone();
 
         cx.spawn(async move |cx| {
-            let handle = cx
+            let _ = cx
                 .open_window(options, move |window, cx| {
                     let entity = cx.new(|cx| MyZipApp::new(initial_event, window, cx));
                     if let Ok(mut slot) = entity_slot.lock() {
@@ -164,38 +181,36 @@ fn main() {
                 .await;
 
             // Periodically drain any macOS `on_open_urls` events arriving while app is running.
-            if let Ok(window_handle) = handle {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(120))
-                        .await;
-                    let batch: Vec<IncomingUrlEvent> = pending_drain
-                        .lock()
-                        .map(|mut q| q.drain(..).collect())
-                        .unwrap_or_default();
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    let update_res = window_handle.update(cx, |app, _window, cx| {
-                        let mut file_paths = Vec::new();
-                        for ev in batch {
-                            match ev {
-                                IncomingUrlEvent::FinderAction(req) => {
-                                    cx.activate(true);
-                                    app.handle_finder_action(req, cx);
-                                }
-                                IncomingUrlEvent::FilePath(p) => file_paths.push(p),
-                            }
-                        }
-                        if !file_paths.is_empty() {
-                            cx.activate(true);
-                            app.handle_dropped_paths(&file_paths, cx);
-                        }
-                    });
-                    if update_res.is_err() {
-                        break;
-                    }
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let batch: Vec<IncomingUrlEvent> = pending_drain
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                if batch.is_empty() {
+                    continue;
                 }
+                let entity = entity_for_drain.lock().ok().and_then(|slot| slot.clone());
+                let Some(entity) = entity else {
+                    continue;
+                };
+                entity.update(cx, |app, cx| {
+                    let mut file_paths = Vec::new();
+                    for ev in batch {
+                        match ev {
+                            IncomingUrlEvent::FinderAction(req) => {
+                                cx.activate(true);
+                                app.handle_finder_action(req, cx);
+                            }
+                            IncomingUrlEvent::FilePath(p) => file_paths.push(p),
+                        }
+                    }
+                    if !file_paths.is_empty() {
+                        app.handle_dropped_paths(&file_paths, cx);
+                    }
+                });
             }
         })
         .detach();

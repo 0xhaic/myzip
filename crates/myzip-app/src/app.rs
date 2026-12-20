@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Pixels, Point,
-    Render, SharedString, Styled, Window, div, point, px,
+    AnyElement, AnyWindowHandle, App, BoxShadow, ClipboardItem, Context, ExternalPaths, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, SharedString, Styled, Window, div, point, px,
 };
 use myzip_core::{
     ArchiveEntry, ArchiveError, ArchiveFormat, ArchiveService, CancelToken, CompressOptions,
@@ -31,7 +31,7 @@ use crate::state::{
     PasswordDialogState, PasswordPurpose, PreviewPaneState, ProgressSheetState,
     SettingsDialogState, TextFieldId, ToastKind, ToastNotification, UserPreferences,
     build_temp_open_dir, default_downloads_dir, expand_tilde, friendly_error_message,
-    is_known_archive_path, shorten_home_path, unique_archive_output_path,
+    is_known_archive_path, shorten_home_path, should_silent_launch, unique_archive_output_path,
     validate_extracted_open_file,
 };
 use crate::theme::{Theme, UI_FONT};
@@ -68,6 +68,7 @@ pub struct MyZipApp {
     pub active_text_field: Option<TextFieldId>,
     pub text_field_select_all: bool,
     pub focus_handle: FocusHandle,
+    pub window_handle: AnyWindowHandle,
     next_toast_id: u64,
     preview_request_seq: u64,
     pending_post_open: PostOpenAction,
@@ -88,6 +89,8 @@ impl MyZipApp {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let silent_launch = should_silent_launch(initial_event.as_ref(), &preferences);
+        let window_handle = window.window_handle();
 
         let mut app = Self {
             service,
@@ -102,6 +105,7 @@ impl MyZipApp {
             active_text_field: None,
             text_field_select_all: false,
             focus_handle,
+            window_handle,
             next_toast_id: 1,
             preview_request_seq: 0,
             pending_post_open: PostOpenAction::None,
@@ -111,6 +115,10 @@ impl MyZipApp {
         app.refresh_finder_extension_status(cx);
 
         if let Some(err) = app.engine_error.clone() {
+            if silent_launch {
+                window.activate_window();
+                cx.activate(true);
+            }
             app.push_toast(ToastKind::Error, err, None, cx);
         }
 
@@ -142,6 +150,15 @@ impl MyZipApp {
         matches!(self.modal, Some(ActiveModal::Progress(_)))
     }
 
+    /// 将因静默启动而隐藏的窗口浮现并激活，用于需要用户交互或错误提示的分支。
+    fn ensure_window_visible(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        cx.activate(true);
+    }
+
     /// Returns a cloned `ArchiveService` or shows an error toast if `7zz` is unavailable.
     fn require_service(&mut self, cx: &mut Context<Self>) -> Option<ArchiveService> {
         if let Some(ref svc) = self.service {
@@ -157,6 +174,7 @@ impl MyZipApp {
             Err(err) => {
                 let msg = friendly_error_message(&err);
                 self.engine_error = Some(msg.clone());
+                self.ensure_window_visible(cx);
                 self.push_toast(ToastKind::Error, msg, None, cx);
                 None
             }
@@ -198,6 +216,7 @@ impl MyZipApp {
         if self.is_task_running() {
             return;
         }
+        self.ensure_window_visible(cx);
         let Some(service) = self.require_service(cx) else {
             return;
         };
@@ -1155,12 +1174,32 @@ impl MyZipApp {
     }
 
     /// 双击压缩包 / 外部系统打开压缩包的统一入口（包括访达「打开方式」、Dock 拖放与拖入窗口）。
-    /// 根据偏好设置「双击压缩包默认动作」决定是浏览打开还是直接智能解压。
+    /// - 默认识别为 `OpenInMyZip`：打开浏览窗口。
+    /// - 偏好为 `SmartExtract`：不打开浏览窗口、不做交互式冲突检测，直接按默认冲突策略与智能解压规则解压并在成功后退出。
     fn open_archive_from_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if is_known_archive_path(&path)
             && self.preferences.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
         {
-            self.trigger_smart_extract_path(path, cx);
+            if self.is_task_running() {
+                return;
+            }
+            let dest_dir = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(default_downloads_dir()));
+            let policy = self.preferences.default_conflict_policy;
+            let exclude_junk = self.preferences.exclude_macos_junk;
+            let reveal = self.preferences.reveal_after_extract;
+            self.launch_smart_extract(
+                path,
+                dest_dir,
+                None,
+                None,
+                policy,
+                exclude_junk,
+                reveal,
+                cx,
+            );
         } else {
             self.open_archive_path(path, None, cx);
         }
@@ -1287,6 +1326,7 @@ impl MyZipApp {
                     }
                     Err(err) => {
                         app.pending_extract_queue.clear();
+                        app.ensure_window_visible(cx);
                         app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
                     }
                 }
@@ -1637,6 +1677,7 @@ impl MyZipApp {
                     }
                     Err(ArchiveError::Cancelled) => {
                         app.pending_extract_queue.clear();
+                        app.ensure_window_visible(cx);
                         app.push_toast(
                             ToastKind::Info,
                             friendly_error_message(&ArchiveError::Cancelled),
@@ -1646,6 +1687,7 @@ impl MyZipApp {
                     }
                     Err(err) => {
                         app.pending_extract_queue.clear();
+                        app.ensure_window_visible(cx);
                         app.push_toast(ToastKind::Error, friendly_error_message(&err), None, cx);
                     }
                 }
@@ -1662,6 +1704,7 @@ impl MyZipApp {
         if self.is_task_running() {
             return;
         }
+        self.ensure_window_visible(cx);
         let dialog = CompressDialogState::new(initial_sources, &self.preferences);
         self.active_text_field = None;
         self.modal = Some(ActiveModal::Compress(dialog));
@@ -2341,6 +2384,7 @@ impl MyZipApp {
         error_message: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_window_visible(cx);
         self.modal = Some(ActiveModal::Password(PasswordDialogState {
             purpose,
             archive_name,
