@@ -73,6 +73,8 @@ pub struct MyZipApp {
     pub launched_silent: bool,
     /// 初始冷启动事件处理完成后置为 `true`；此后来自外部的事件视为「已有运行窗口」。
     pub has_finished_initial_launch: bool,
+    /// 记录 `ensure_window_visible` 被调用次数，用于判断外部事件分发期间是否已主动显窗。
+    window_surface_count: u64,
     next_toast_id: u64,
     preview_request_seq: u64,
     pending_post_open: PostOpenAction,
@@ -112,6 +114,7 @@ impl MyZipApp {
             window_handle,
             launched_silent: silent_launch,
             has_finished_initial_launch: false,
+            window_surface_count: 0,
             next_toast_id: 1,
             preview_request_seq: 0,
             pending_post_open: PostOpenAction::None,
@@ -170,11 +173,17 @@ impl MyZipApp {
     /// 将因静默启动而隐藏的窗口浮现并激活，用于需要用户交互或错误提示的分支。
     fn ensure_window_visible(&mut self, cx: &mut Context<Self>) {
         self.launched_silent = false;
+        self.window_surface_count = self.window_surface_count.saturating_add(1);
         let handle = self.window_handle;
         let _ = handle.update(cx, |_, window, _| {
             window.activate_window();
         });
         cx.activate(true);
+    }
+
+    /// 返回 `ensure_window_visible` 的累计调用次数。
+    pub fn window_surface_count(&self) -> u64 {
+        self.window_surface_count
     }
 
     /// Returns a cloned `ArchiveService` or shows an error toast if `7zz` is unavailable.

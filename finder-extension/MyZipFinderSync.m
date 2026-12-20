@@ -455,8 +455,53 @@ typedef struct {
     return components.URL;
 }
 
+- (nullable NSURL *)extensionBundleURL {
+    return [NSBundle mainBundle].bundleURL;
+}
+
+- (nullable NSURL *)hostApplicationBundleURL {
+    NSURL *cursor = [self extensionBundleURL];
+    for (NSUInteger depth = 0; depth < 4 && cursor != nil; depth++) {
+        cursor = [cursor URLByDeletingLastPathComponent];
+        if (cursor == nil) {
+            break;
+        }
+        if ([[cursor pathExtension] caseInsensitiveCompare:@"app"] == NSOrderedSame) {
+            return cursor;
+        }
+    }
+    return nil;
+}
+
+- (NSWorkspaceOpenConfiguration *)openURLConfiguration {
+    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+    config.activates = NO;
+    config.addsToRecentItems = NO;
+    return config;
+}
+
 - (void)openDispatchURL:(NSURL *)url {
-    [[NSWorkspace sharedWorkspace] openURL:url];
+    NSURL *appURL = [self hostApplicationBundleURL];
+    if (appURL == nil) {
+        appURL = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:url];
+    }
+
+    NSWorkspaceOpenConfiguration *config = [self openURLConfiguration];
+    if (appURL != nil) {
+        [[NSWorkspace sharedWorkspace] openURLs:@[url]
+                           withApplicationAtURL:appURL
+                                  configuration:config
+                              completionHandler:^(NSRunningApplication * _Nullable app, NSError * _Nullable error) {
+            (void)app;
+            if (error != nil) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSWorkspace sharedWorkspace] openURL:url];
+                });
+            }
+        }];
+    } else {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
 }
 
 - (void)dispatchAction:(NSString *)actionId archiveOnly:(BOOL)archiveOnly {

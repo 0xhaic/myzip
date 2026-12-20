@@ -552,6 +552,20 @@ impl UserPreferences {
         prefs
     }
 
+    /// Read preferences without side effects (no backup writes, no extension sync).
+    /// Suitable for lightweight read-only classification checks.
+    pub fn peek() -> Self {
+        Self::peek_from_path(&Self::settings_path())
+    }
+
+    pub fn peek_from_path(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<Self>(&raw)
+                .unwrap_or_else(|_| Self::salvage_from_json(&raw)),
+            Err(_) => Self::default(),
+        }
+    }
+
     /// Load preferences from `path` with field-level fault tolerance.
     ///
     /// - Missing file -> defaults.
@@ -998,6 +1012,233 @@ pub const fn finder_action_requires_ui(action: FinderMenuItemId) -> bool {
             | FinderMenuItemId::BrowseArchive
             | FinderMenuItemId::TestArchive
     )
+}
+
+/// Returns `true` when externally opening `path` should run silently in the background
+/// (default-handler archive + SmartExtract preference), without surfacing the window.
+pub fn is_silent_external_file_open(path: &Path) -> bool {
+    if !is_known_archive_path(path) {
+        return false;
+    }
+    let prefs = UserPreferences::peek();
+    prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+        && is_myzip_default_handler_for_path(path)
+}
+
+#[cfg(target_os = "macos")]
+mod appkit_runtime {
+    use std::ffi::{c_char, c_long, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend(obj: *mut c_void, op: *mut c_void, ...) -> *mut c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            allocator: *const c_void,
+            bytes: *const u8,
+            num_bytes: c_long,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    type ObjcMsgSendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, ...) -> *mut c_void;
+
+    unsafe fn send_ptr0(obj: *mut c_void, sel: *mut c_void) -> *mut c_void {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(raw);
+            f(obj, sel)
+        }
+    }
+
+    unsafe fn send_ptr1(
+        obj: *mut c_void,
+        sel: *mut c_void,
+        arg: *mut c_void,
+    ) -> *mut c_void {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(raw);
+            f(obj, sel, arg)
+        }
+    }
+
+    unsafe fn send_void0(obj: *mut c_void, sel: *mut c_void) {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(raw);
+            f(obj, sel);
+        }
+    }
+
+    unsafe fn send_void1(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(raw);
+            f(obj, sel, arg);
+        }
+    }
+
+    unsafe fn send_bool0(obj: *mut c_void, sel: *mut c_void) -> bool {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool =
+                std::mem::transmute(raw);
+            f(obj, sel)
+        }
+    }
+
+    unsafe fn send_bool1_obj(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) -> bool {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool =
+                std::mem::transmute(raw);
+            f(obj, sel, arg)
+        }
+    }
+
+    unsafe fn send_bool1_uint(obj: *mut c_void, sel: *mut c_void, arg: usize) -> bool {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> bool =
+                std::mem::transmute(raw);
+            f(obj, sel, arg)
+        }
+    }
+
+    unsafe fn send_bool2_obj_uint(
+        obj: *mut c_void,
+        sel: *mut c_void,
+        arg1: *mut c_void,
+        arg2: usize,
+    ) -> bool {
+        // SAFETY: caller supplies matching ObjC selector signature.
+        unsafe {
+            let raw: ObjcMsgSendPtr = objc_msgSend;
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, usize) -> bool =
+                std::mem::transmute(raw);
+            f(obj, sel, arg1, arg2)
+        }
+    }
+
+    unsafe fn shared_application() -> Option<*mut c_void> {
+        // SAFETY: ObjC runtime class/selector lookup and +[NSApplication sharedApplication].
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return None;
+            }
+            let sel = sel_registerName(c"sharedApplication".as_ptr());
+            let app = send_ptr0(cls, sel);
+            if app.is_null() { None } else { Some(app) }
+        }
+    }
+
+    pub(super) fn is_active() -> bool {
+        // SAFETY: `-[NSApplication isActive]` returns BOOL.
+        unsafe {
+            let Some(app) = shared_application() else {
+                return false;
+            };
+            let sel = sel_registerName(c"isActive".as_ptr());
+            send_bool0(app, sel)
+        }
+    }
+
+    /// Cooperative activation (macOS 14+): yield activation back to Finder and explicitly
+    /// activate Finder's running application so focus returns even when LaunchServices
+    /// activated MyZip for a file open.
+    pub(super) fn return_focus_to_finder() {
+        // SAFETY: All ObjC messages match documented AppKit signatures; CFString is released.
+        unsafe {
+            let Some(app) = shared_application() else {
+                return;
+            };
+
+            let cf_bundle = CFStringCreateWithBytes(
+                std::ptr::null(),
+                b"com.apple.finder".as_ptr(),
+                16,
+                0x0800_0100,
+                0,
+            );
+            if cf_bundle.is_null() {
+                send_void0(app, sel_registerName(c"deactivate".as_ptr()));
+                return;
+            }
+            let cls_running = objc_getClass(c"NSRunningApplication".as_ptr());
+            let sel_running = sel_registerName(c"runningApplicationsWithBundleIdentifier:".as_ptr());
+            let apps = if cls_running.is_null() {
+                std::ptr::null_mut()
+            } else {
+                send_ptr1(cls_running, sel_running, cf_bundle.cast_mut())
+            };
+            CFRelease(cf_bundle);
+            if apps.is_null() {
+                send_void0(app, sel_registerName(c"deactivate".as_ptr()));
+                return;
+            }
+            let finder = send_ptr0(apps, sel_registerName(c"firstObject".as_ptr()));
+            if finder.is_null() {
+                send_void0(app, sel_registerName(c"deactivate".as_ptr()));
+                return;
+            }
+
+            let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+            let sel_yield = sel_registerName(c"yieldActivationToApplication:".as_ptr());
+            if send_bool1_obj(app, sel_responds, sel_yield) {
+                send_void1(app, sel_yield, finder);
+            }
+
+            let sel_activate_coop = sel_registerName(c"activateFromApplication:options:".as_ptr());
+            let my_app = if cls_running.is_null() {
+                std::ptr::null_mut()
+            } else {
+                send_ptr0(
+                    cls_running,
+                    sel_registerName(c"currentApplication".as_ptr()),
+                )
+            };
+            if !my_app.is_null() && send_bool1_obj(finder, sel_responds, sel_activate_coop) {
+                // NSApplicationActivateAllWindows (1 << 0)
+                send_bool2_obj_uint(finder, sel_activate_coop, my_app, 1usize << 0);
+            } else {
+                send_void0(app, sel_registerName(c"deactivate".as_ptr()));
+                let sel_activate = sel_registerName(c"activateWithOptions:".as_ptr());
+                // NSApplicationActivateAllWindows (1 << 0) | NSApplicationActivateIgnoringOtherApps (1 << 1)
+                send_bool1_uint(finder, sel_activate, (1usize << 0) | (1usize << 1));
+            }
+        }
+    }
+}
+
+/// If MyZip is currently active, return focus to Finder. Used only for running-window
+/// external silent actions so a silent background job never keeps focus (or steals focus
+/// from an unrelated frontmost app when macOS did not activate MyZip).
+pub fn deactivate_myzip_app_if_active() {
+    #[cfg(target_os = "macos")]
+    {
+        if appkit_runtime::is_active() {
+            appkit_runtime::return_focus_to_finder();
+        }
+    }
 }
 
 /// Pure check for silent cold launch:
