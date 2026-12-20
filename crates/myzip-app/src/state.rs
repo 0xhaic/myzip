@@ -1022,6 +1022,8 @@ pub fn should_silent_launch_with_handler(
                 FinderMenuItemId::Compress7z
                     | FinderMenuItemId::CompressZip
                     | FinderMenuItemId::CompressTarGz
+                    | FinderMenuItemId::SmartExtract
+                    | FinderMenuItemId::ExtractToFolder
             ) && !req.paths.is_empty()
         }
         None => false,
@@ -2002,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn should_silent_launch_for_quick_compress_finder_actions() {
+    fn should_silent_launch_for_silent_finder_actions() {
         let prefs = UserPreferences::default();
         let target = PathBuf::from("/Users/test/Downloads/demo.txt");
 
@@ -2010,6 +2012,8 @@ mod tests {
             FinderMenuItemId::Compress7z,
             FinderMenuItemId::CompressZip,
             FinderMenuItemId::CompressTarGz,
+            FinderMenuItemId::SmartExtract,
+            FinderMenuItemId::ExtractToFolder,
         ] {
             let req = InitialLaunchEvent::FinderAction(FinderActionRequest {
                 action,
@@ -2033,8 +2037,6 @@ mod tests {
         for action in [
             FinderMenuItemId::CompressDialog,
             FinderMenuItemId::CompressEncrypted,
-            FinderMenuItemId::SmartExtract,
-            FinderMenuItemId::ExtractToFolder,
             FinderMenuItemId::ExtractDialog,
             FinderMenuItemId::BrowseArchive,
             FinderMenuItemId::TestArchive,

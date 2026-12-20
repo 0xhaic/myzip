@@ -1359,7 +1359,7 @@ impl MyZipApp {
                                 exclude_macos_junk: exclude_junk,
                                 remaining_archives,
                             }));
-                            cx.activate(true);
+                            app.ensure_window_visible(cx);
                             cx.notify();
                         }
                     }

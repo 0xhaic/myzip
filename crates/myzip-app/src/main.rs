@@ -61,6 +61,25 @@ fn parse_incoming_url(raw: &str) -> Option<IncomingUrlEvent> {
     }
 }
 
+/// How long to wait after `applicationDidFinishLaunching` for cold-launch AppleEvents
+/// (`application:openURLs:`) before treating the launch as a regular Welcome window open.
+/// Without this wait, LaunchServices cold-launch `openURLs` can arrive after `app.run` has
+/// already decided to show a visible window (flashing a window for silent Finder actions).
+const STARTUP_OPEN_URL_WAIT_MS: u64 = 200;
+
+fn drain_first_pending_event(
+    pending: &Arc<Mutex<Vec<IncomingUrlEvent>>>,
+) -> Option<InitialLaunchEvent> {
+    let mut queue = pending.lock().ok()?;
+    if queue.is_empty() {
+        return None;
+    }
+    Some(match queue.remove(0) {
+        IncomingUrlEvent::FinderAction(req) => InitialLaunchEvent::FinderAction(req),
+        IncomingUrlEvent::FilePath(path) => InitialLaunchEvent::OpenPath(path),
+    })
+}
+
 fn default_window_options(cx: &App, show: bool) -> WindowOptions {
     let bounds = Bounds::centered(
         None,
@@ -164,35 +183,38 @@ fn main() {
         menus::register_keybindings(cx);
         menus::install_menus(cx);
 
-        let initial_event = cli_event.or_else(|| {
-            pending_events.lock().ok().and_then(|mut q| {
-                if q.is_empty() {
-                    None
-                } else {
-                    match q.remove(0) {
-                        IncomingUrlEvent::FinderAction(req) => {
-                            Some(InitialLaunchEvent::FinderAction(req))
-                        }
-                        IncomingUrlEvent::FilePath(path) => {
-                            Some(InitialLaunchEvent::OpenPath(path))
-                        }
-                    }
-                }
-            })
-        });
-
-        let silent_launch = is_silent_launch_event(initial_event.as_ref());
-        if !silent_launch {
-            cx.activate(true);
-        }
-
-        let options = default_window_options(cx, !silent_launch);
+        // Always create the initial window hidden; macOS may deliver cold-launch `application:openURLs:`
+        // shortly after `applicationDidFinishLaunching` returns, so wait briefly for it before deciding
+        // whether this launch is a silent background action or a visible window.
+        let immediate_event = cli_event.or_else(|| drain_first_pending_event(&pending_events));
+        let options = default_window_options(cx, false);
         let entity_slot = active_entity.clone();
         let entity_for_drain = entity_slot.clone();
+        let pending_for_startup = pending_events.clone();
         let pending_drain = pending_events.clone();
 
         cx.spawn(async move |cx| {
-            let _ = cx
+            let mut initial_event = immediate_event;
+            if initial_event.is_none() {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(STARTUP_OPEN_URL_WAIT_MS);
+                loop {
+                    if let Some(event) = drain_first_pending_event(&pending_for_startup) {
+                        initial_event = Some(event);
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(15))
+                        .await;
+                }
+            }
+
+            let silent_launch = is_silent_launch_event(initial_event.as_ref());
+
+            let handle = cx
                 .open_window(options, move |window, cx| {
                     let entity = cx.new(|cx| MyZipApp::new(initial_event, window, cx));
                     if let Ok(mut slot) = entity_slot.lock() {
@@ -201,6 +223,15 @@ fn main() {
                     entity
                 })
                 .await;
+
+            if !silent_launch
+                && let Ok(window_handle) = handle
+            {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                });
+            }
 
             // Periodically drain any macOS `on_open_urls` events arriving while app is running.
             loop {
