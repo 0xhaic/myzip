@@ -20,6 +20,9 @@ use crate::theme::ThemeMode;
 /// Maximum number of recent archives retained in `settings.json`.
 pub const MAX_RECENT_ARCHIVES: usize = 8;
 
+/// Primary bundle identifier of the MyZip app.
+pub const MYZIP_BUNDLE_ID: &str = "com.myzip.app";
+
 /// Top-level view mode of the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
@@ -553,13 +556,225 @@ impl UserPreferences {
 }
 
 /// Pure check for silent Smart Extract launch: opening a known archive externally while the
-/// user has configured double-click to run Smart Extract directly.
+/// user has configured double-click to run Smart Extract directly AND MyZip is that file
+/// type's system default handler.
 pub fn should_silent_launch(
     event: Option<&InitialLaunchEvent>,
     prefs: &UserPreferences,
 ) -> bool {
-    matches!(event, Some(InitialLaunchEvent::OpenPath(path)) if is_known_archive_path(path))
-        && prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+    should_silent_launch_with_handler(event, prefs, is_myzip_default_handler_for_path)
+}
+
+#[cfg(target_os = "macos")]
+mod launch_services {
+    use std::ffi::{CStr, c_char, c_long, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type CFAllocatorRef = *const c_void;
+    type CFBundleRef = *const c_void;
+    type CFErrorRef = *const c_void;
+    type CFIndex = c_long;
+    type CFStringEncoding = u32;
+    type CFStringRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type Boolean = u8;
+    type LSRolesMask = u32;
+    type OSStatus = i32;
+
+    const CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const LS_ROLES_ALL: LSRolesMask = 0xFFFF_FFFF;
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFAllocatorRef,
+            buffer: *const u8,
+            buf_len: CFIndex,
+            is_directory: Boolean,
+        ) -> CFURLRef;
+        fn CFBundleCreate(allocator: CFAllocatorRef, bundle_url: CFURLRef) -> CFBundleRef;
+        fn CFBundleGetIdentifier(bundle: CFBundleRef) -> CFStringRef;
+        fn CFBundleGetMainBundle() -> CFBundleRef;
+        fn CFStringGetCString(
+            string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> Boolean;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSGetApplicationForURL(
+            in_url: CFURLRef,
+            in_role_mask: LSRolesMask,
+            out_app_ref: *mut c_void,
+            out_app_url: *mut CFURLRef,
+        ) -> OSStatus;
+    }
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type LsCopyDefaultApplicationUrlFn = unsafe extern "C" fn(
+        in_url: CFURLRef,
+        in_role_mask: LSRolesMask,
+        out_error: *mut CFErrorRef,
+    ) -> CFURLRef;
+
+    fn cf_string_to_utf8(string: CFStringRef) -> Option<String> {
+        if string.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 1024];
+        // SAFETY: `string` is a valid CFStringRef and `buf` is valid for 1024 bytes.
+        let ok = unsafe {
+            CFStringGetCString(
+                string,
+                buf.as_mut_ptr(),
+                buf.len() as CFIndex,
+                CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `CFStringGetCString` NUL-terminated the buffer on success.
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().ok()?;
+        Some(text.to_string())
+    }
+
+    fn copy_default_application_url(file_url: CFURLRef) -> CFURLRef {
+        // Prefer modern `LSCopyDefaultApplicationURLForURL` when exported; fall back to
+        // `LSGetApplicationForURL` otherwise.
+        // SAFETY: `RTLD_DEFAULT` + static NUL-terminated symbol name.
+        let sym = unsafe { dlsym(RTLD_DEFAULT, c"LSCopyDefaultApplicationURLForURL".as_ptr()) };
+        if !sym.is_null() {
+            // SAFETY: symbol has the documented C signature of
+            // `LSCopyDefaultApplicationURLForURL` when present in LaunchServices.
+            let func: LsCopyDefaultApplicationUrlFn = unsafe { std::mem::transmute(sym) };
+            // SAFETY: `file_url` is valid; outError is NULL.
+            let url = unsafe { func(file_url, LS_ROLES_ALL, std::ptr::null_mut()) };
+            if !url.is_null() {
+                return url;
+            }
+        }
+        let mut app_url: CFURLRef = std::ptr::null();
+        // SAFETY: `file_url` is valid; `app_url` is a valid out-pointer; outAppRef is NULL.
+        let status = unsafe {
+            LSGetApplicationForURL(file_url, LS_ROLES_ALL, std::ptr::null_mut(), &mut app_url)
+        };
+        if status == 0 { app_url } else { std::ptr::null() }
+    }
+
+    pub(super) fn default_handler_bundle_id_for_path(path: &Path) -> Option<String> {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        // SAFETY: `bytes` is a valid path buffer; returns +1 retained CFURLRef or NULL.
+        let file_url = unsafe {
+            CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as CFIndex,
+                path.is_dir() as Boolean,
+            )
+        };
+        if file_url.is_null() {
+            return None;
+        }
+        let app_url = copy_default_application_url(file_url);
+        // SAFETY: `file_url` was created above and is owned here.
+        unsafe { CFRelease(file_url) };
+        if app_url.is_null() {
+            return None;
+        }
+        // SAFETY: `app_url` is a +1 retained CFURLRef.
+        let bundle = unsafe { CFBundleCreate(std::ptr::null(), app_url) };
+        // SAFETY: `app_url` is owned here and no longer needed after CFBundleCreate.
+        unsafe { CFRelease(app_url) };
+        if bundle.is_null() {
+            return None;
+        }
+        // SAFETY: `bundle` is a valid CFBundleRef; the returned identifier is not owned.
+        let id = cf_string_to_utf8(unsafe { CFBundleGetIdentifier(bundle) });
+        // SAFETY: `bundle` was created via CFBundleCreate and is owned here.
+        unsafe { CFRelease(bundle) };
+        id
+    }
+
+    pub(super) fn current_bundle_identifier() -> Option<String> {
+        // SAFETY: `CFBundleGetMainBundle` returns a non-owned CFBundleRef (or NULL).
+        let bundle = unsafe { CFBundleGetMainBundle() };
+        if bundle.is_null() {
+            return None;
+        }
+        // SAFETY: `bundle` is valid for process lifetime; identifier is not owned.
+        cf_string_to_utf8(unsafe { CFBundleGetIdentifier(bundle) })
+    }
+}
+
+/// Return the bundle identifier of the system default application for `path`, if known.
+pub fn default_handler_bundle_id_for_path(path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        launch_services::default_handler_bundle_id_for_path(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Bundle identifier of the currently running MyZip app (falls back to `com.myzip.app`).
+pub fn myzip_bundle_identifier() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        launch_services::current_bundle_identifier()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| MYZIP_BUNDLE_ID.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MYZIP_BUNDLE_ID.to_string()
+    }
+}
+
+/// Pure bundle-ID comparison helper.
+pub fn bundle_ids_match(default_handler_id: Option<&str>, current_app_id: &str) -> bool {
+    default_handler_id.is_some_and(|id| id.eq_ignore_ascii_case(current_app_id))
+}
+
+/// Returns `true` only when MyZip is the system default handler for `path`.
+/// Any LaunchServices failure safely returns `false` (falling back to browse).
+pub fn is_myzip_default_handler_for_path(path: &Path) -> bool {
+    let default_id = default_handler_bundle_id_for_path(path);
+    bundle_ids_match(default_id.as_deref(), &myzip_bundle_identifier())
+}
+
+/// Pure check for silent Smart Extract launch: opening a known archive externally while the
+/// user has configured double-click to run Smart Extract directly AND MyZip is that file
+/// type's system default handler.
+pub fn should_silent_launch_with_handler(
+    event: Option<&InitialLaunchEvent>,
+    prefs: &UserPreferences,
+    is_default_handler: impl FnOnce(&Path) -> bool,
+) -> bool {
+    match event {
+        Some(InitialLaunchEvent::OpenPath(path)) => {
+            is_known_archive_path(path)
+                && prefs.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+                && is_default_handler(path)
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` when the app is cold-launched to silently smart-extract an archive.
@@ -1505,12 +1720,43 @@ mod tests {
         let plain_file_event = InitialLaunchEvent::OpenPath(PathBuf::from("/tmp/notes.txt"));
 
         // Default OpenInMyZip -> never silent.
-        assert!(!should_silent_launch(Some(&archive_event), &prefs));
+        assert!(!should_silent_launch_with_handler(
+            Some(&archive_event),
+            &prefs,
+            |_| true,
+        ));
 
         prefs.double_click_archive_action = DoubleClickArchiveAction::SmartExtract;
-        assert!(should_silent_launch(Some(&archive_event), &prefs));
-        assert!(!should_silent_launch(Some(&plain_file_event), &prefs));
-        assert!(!should_silent_launch(None, &prefs));
+        // SmartExtract + MyZip is the default handler -> silent.
+        assert!(should_silent_launch_with_handler(
+            Some(&archive_event),
+            &prefs,
+            |_| true,
+        ));
+        // SmartExtract + MyZip is NOT the default handler (e.g. right-click Open With) -> browse.
+        assert!(!should_silent_launch_with_handler(
+            Some(&archive_event),
+            &prefs,
+            |_| false,
+        ));
+        assert!(!should_silent_launch_with_handler(
+            Some(&plain_file_event),
+            &prefs,
+            |_| true,
+        ));
+        assert!(!should_silent_launch_with_handler(None, &prefs, |_| true));
+    }
+
+    #[test]
+    fn bundle_id_comparison_and_launch_services_query_do_not_panic() {
+        assert!(bundle_ids_match(Some("com.myzip.app"), "com.myzip.app"));
+        assert!(bundle_ids_match(Some("COM.MYZIP.APP"), "com.myzip.app"));
+        assert!(!bundle_ids_match(Some("com.keka.Keka"), "com.myzip.app"));
+        assert!(!bundle_ids_match(None, "com.myzip.app"));
+
+        // Smoke-check the LaunchServices helper never panics on valid/invalid paths.
+        let _ = default_handler_bundle_id_for_path(Path::new("/tmp/__myzip_default_handler_probe__.zip"));
+        let _ = is_myzip_default_handler_for_path(Path::new(""));
     }
 
     #[test]

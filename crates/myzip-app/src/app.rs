@@ -31,8 +31,8 @@ use crate::state::{
     PasswordDialogState, PasswordPurpose, PreviewPaneState, ProgressSheetState,
     SettingsDialogState, TextFieldId, ToastKind, ToastNotification, UserPreferences,
     build_temp_open_dir, default_downloads_dir, expand_tilde, friendly_error_message,
-    is_known_archive_path, shorten_home_path, should_silent_launch, unique_archive_output_path,
-    validate_extracted_open_file,
+    is_known_archive_path, is_myzip_default_handler_for_path, shorten_home_path,
+    should_silent_launch, unique_archive_output_path, validate_extracted_open_file,
 };
 use crate::theme::{Theme, UI_FONT};
 use crate::views;
@@ -365,8 +365,20 @@ impl MyZipApp {
         cx.notify();
     }
 
-    /// Bandizip-style smart drag-and-drop handler for both Home and Browser views.
+    /// Bandizip-style smart drag-and-drop handler for paths dropped directly onto the window.
+    /// A single known archive dropped onto the window always opens in ArchiveBrowser (never
+    /// triggers the external double-click Smart Extract preference).
     pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.handle_path_batch(paths, false, cx);
+    }
+
+    /// OS-level external open handler (macOS `on_open_urls` / file URL delivery).
+    /// Applies the configured double-click archive action when MyZip is the default handler.
+    pub fn handle_external_open_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.handle_path_batch(paths, true, cx);
+    }
+
+    fn handle_path_batch(&mut self, paths: &[PathBuf], from_external_open: bool, cx: &mut Context<Self>) {
         self.drag_hover = None;
         if self.is_task_running() {
             cx.notify();
@@ -389,9 +401,16 @@ impl MyZipApp {
             return;
         }
 
-        // Single known archive -> follow the configured default double-click action.
+        // Single known archive:
+        // - OS external open -> follow double-click preference (only when MyZip is the default
+        //   handler for this file type);
+        // - Window drag-and-drop -> always browse in ArchiveBrowser.
         if paths.len() == 1 && is_known_archive_path(&paths[0]) {
-            self.open_archive_from_external(paths[0].clone(), cx);
+            if from_external_open {
+                self.open_archive_from_external(paths[0].clone(), cx);
+            } else {
+                self.open_archive_path(paths[0].clone(), None, cx);
+            }
             return;
         }
 
@@ -1173,12 +1192,14 @@ impl MyZipApp {
         self.begin_smart_extract(job, cx);
     }
 
-    /// 双击压缩包 / 外部系统打开压缩包的统一入口（包括访达「打开方式」、Dock 拖放与拖入窗口）。
-    /// - 默认识别为 `OpenInMyZip`：打开浏览窗口。
-    /// - 偏好为 `SmartExtract`：不打开浏览窗口、不做交互式冲突检测，直接按默认冲突策略与智能解压规则解压并在成功后退出。
+    /// 双击压缩包 / 外部系统打开压缩包的统一入口（包括访达「打开方式」、Dock 拖放与系统文件打开）。
+    /// - 仅当 MyZip 是该文件类型的系统默认打开程序且偏好为 `SmartExtract` 时：不打开浏览窗口、
+    ///   不做交互式冲突检测，直接按默认冲突策略与智能解压规则解压并在成功后退出。
+    /// - 否则（包括右键「打开方式 → MyZip」打开非默认类型）：一律打开 ArchiveBrowser 浏览。
     fn open_archive_from_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if is_known_archive_path(&path)
             && self.preferences.double_click_archive_action == DoubleClickArchiveAction::SmartExtract
+            && is_myzip_default_handler_for_path(&path)
         {
             if self.is_task_running() {
                 return;

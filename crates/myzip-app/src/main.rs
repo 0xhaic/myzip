@@ -208,7 +208,7 @@ fn main() {
                         }
                     }
                     if !file_paths.is_empty() {
-                        app.handle_dropped_paths(&file_paths, cx);
+                        app.handle_external_open_paths(&file_paths, cx);
                     }
                 });
             }
