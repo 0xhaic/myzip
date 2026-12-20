@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +23,30 @@ pub const MAX_RECENT_ARCHIVES: usize = 8;
 
 /// Primary bundle identifier of the MyZip app.
 pub const MYZIP_BUNDLE_ID: &str = "com.myzip.app";
+
+/// Atomically write `content` to `path` via a sibling temporary file, `sync_all`, and `rename`.
+fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
 
 /// Top-level view mode of the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +335,12 @@ impl FinderMenuConfig {
 
     /// Path readable by the sandboxed `com.myzip.app.FinderSync` extension.
     pub fn extension_config_path() -> PathBuf {
+        if let Ok(custom) = std::env::var("MYZIP_FINDER_MENU_PATH") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         PathBuf::from(home)
             .join("Library")
@@ -326,9 +357,6 @@ impl FinderMenuConfig {
     /// so right-click menu edits take effect immediately in Finder.
     pub fn sync_to_extension(&self) {
         let path = Self::extension_config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let payload = FinderExtensionConfigPayload {
             version: 1,
             enabled: FinderMenuItemId::all()
@@ -338,7 +366,7 @@ impl FinderMenuConfig {
                 .collect(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(path, json);
+            let _ = write_file_atomic(&path, &json);
         }
     }
 }
@@ -503,6 +531,12 @@ impl Default for UserPreferences {
 
 impl UserPreferences {
     pub fn settings_path() -> PathBuf {
+        if let Ok(custom) = std::env::var("MYZIP_SETTINGS_PATH") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         PathBuf::from(home)
             .join("Library")
@@ -513,22 +547,98 @@ impl UserPreferences {
 
     pub fn load() -> Self {
         let path = Self::settings_path();
-        let prefs: Self = match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
-        };
+        let prefs = Self::load_from_path(&path);
         prefs.finder_menu.sync_to_extension();
         prefs
     }
 
+    /// Load preferences from `path` with field-level fault tolerance.
+    ///
+    /// - Missing file -> defaults.
+    /// - Valid JSON -> full parse.
+    /// - Invalid JSON -> backs up raw content to `<path>.bak`, then salvages every valid field
+    ///   individually so a single corrupted field never resets unrelated settings.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        if let Ok(prefs) = serde_json::from_str::<Self>(&raw) {
+            return prefs;
+        }
+
+        let mut backup_os = path.as_os_str().to_os_string();
+        backup_os.push(".bak");
+        let _ = write_file_atomic(Path::new(&backup_os), &raw);
+
+        Self::salvage_from_json(&raw)
+    }
+
+    fn salvage_from_json(raw: &str) -> Self {
+        let mut prefs = Self::default();
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            return prefs;
+        };
+
+        fn take<T: serde::de::DeserializeOwned>(
+            map: &serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            target: &mut T,
+        ) {
+            if let Some(value) = map.get(key)
+                && let Ok(parsed) = serde_json::from_value::<T>(value.clone())
+            {
+                *target = parsed;
+            }
+        }
+
+        take(&map, "default_extract_mode", &mut prefs.default_extract_mode);
+        take(
+            &map,
+            "default_conflict_policy",
+            &mut prefs.default_conflict_policy,
+        );
+        take(&map, "smart_extract_direct", &mut prefs.smart_extract_direct);
+        take(
+            &map,
+            "reveal_after_extract",
+            &mut prefs.reveal_after_extract,
+        );
+        take(
+            &map,
+            "default_compress_format",
+            &mut prefs.default_compress_format,
+        );
+        take(
+            &map,
+            "default_compress_level",
+            &mut prefs.default_compress_level,
+        );
+        take(
+            &map,
+            "exclude_macos_junk",
+            &mut prefs.exclude_macos_junk,
+        );
+        take(&map, "theme_mode", &mut prefs.theme_mode);
+        take(&map, "recent_archives", &mut prefs.recent_archives);
+        take(&map, "finder_menu", &mut prefs.finder_menu);
+        take(
+            &map,
+            "double_click_archive_action",
+            &mut prefs.double_click_archive_action,
+        );
+        prefs
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        write_file_atomic(path, &json)
+    }
+
     pub fn save(&self) {
         let path = Self::settings_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        let _ = self.save_to_path(&path);
         self.finder_menu.sync_to_extension();
     }
 
@@ -1889,6 +1999,151 @@ mod tests {
 
         let _ = default_handler_bundle_id_for_content_type("public.zip-archive");
         let _ = default_handler_bundle_id_for_content_type("");
+    }
+
+    #[test]
+    fn preferences_full_roundtrip_preserves_all_fields() {
+        use myzip_core::ExtractMode;
+
+        let dir = build_temp_open_dir(Path::new("state-prefs-roundtrip"));
+        fs::create_dir_all(&dir).unwrap();
+        let settings_file = dir.join("settings.json");
+
+        let prefs = UserPreferences {
+            default_extract_mode: ExtractMode::AlwaysCreateFolder,
+            default_conflict_policy: ConflictPolicy::Overwrite,
+            smart_extract_direct: false,
+            reveal_after_extract: false,
+            default_compress_format: ArchiveFormat::Zip,
+            default_compress_level: CompressionLevel::Ultra,
+            exclude_macos_junk: false,
+            theme_mode: ThemeMode::Dark,
+            recent_archives: vec![RecentArchive {
+                path: PathBuf::from("/Users/test/Downloads/demo.7z"),
+                format_label: "7Z".to_string(),
+                size_bytes: 12345,
+                opened_at_unix: 1_700_000_000,
+            }],
+            finder_menu: FinderMenuConfig {
+                enabled: vec![
+                    FinderMenuItemId::CompressZip,
+                    FinderMenuItemId::SmartExtract,
+                ],
+            },
+            double_click_archive_action: DoubleClickArchiveAction::SmartExtract,
+        };
+
+        prefs.save_to_path(&settings_file).unwrap();
+        let loaded = UserPreferences::load_from_path(&settings_file);
+
+        assert_eq!(loaded.default_extract_mode, prefs.default_extract_mode);
+        assert_eq!(
+            loaded.default_conflict_policy,
+            prefs.default_conflict_policy
+        );
+        assert_eq!(loaded.smart_extract_direct, prefs.smart_extract_direct);
+        assert_eq!(loaded.reveal_after_extract, prefs.reveal_after_extract);
+        assert_eq!(
+            loaded.default_compress_format,
+            prefs.default_compress_format
+        );
+        assert_eq!(
+            loaded.default_compress_level,
+            prefs.default_compress_level
+        );
+        assert_eq!(loaded.exclude_macos_junk, prefs.exclude_macos_junk);
+        assert_eq!(loaded.theme_mode, prefs.theme_mode);
+        assert_eq!(loaded.recent_archives, prefs.recent_archives);
+        assert_eq!(loaded.finder_menu, prefs.finder_menu);
+        assert_eq!(
+            loaded.double_click_archive_action,
+            prefs.double_click_archive_action
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_partial_corruption_salvages_valid_fields_and_writes_backup() {
+        use myzip_core::ExtractMode;
+
+        let dir = build_temp_open_dir(Path::new("state-prefs-corrupt"));
+        fs::create_dir_all(&dir).unwrap();
+        let settings_file = dir.join("settings.json");
+
+        let original = UserPreferences {
+            default_extract_mode: ExtractMode::Direct,
+            default_conflict_policy: ConflictPolicy::Skip,
+            smart_extract_direct: false,
+            reveal_after_extract: false,
+            default_compress_format: ArchiveFormat::TarGz,
+            default_compress_level: CompressionLevel::Maximum,
+            exclude_macos_junk: false,
+            theme_mode: ThemeMode::Light,
+            recent_archives: vec![RecentArchive {
+                path: PathBuf::from("/Users/test/Archive.7z"),
+                format_label: "7Z".to_string(),
+                size_bytes: 42,
+                opened_at_unix: 1_700_000_001,
+            }],
+            finder_menu: FinderMenuConfig {
+                enabled: vec![FinderMenuItemId::SmartExtract],
+            },
+            double_click_archive_action: DoubleClickArchiveAction::SmartExtract,
+        };
+
+        let mut value = serde_json::to_value(&original).unwrap();
+        value["default_extract_mode"] = serde_json::json!("InvalidVariant");
+        let raw = serde_json::to_string_pretty(&value).unwrap();
+        fs::write(&settings_file, &raw).unwrap();
+
+        let loaded = UserPreferences::load_from_path(&settings_file);
+
+        // Corrupted field falls back to default; every other field remains intact.
+        assert_eq!(loaded.default_extract_mode, ExtractMode::SmartAuto);
+        assert_eq!(loaded.default_conflict_policy, ConflictPolicy::Skip);
+        assert!(!loaded.smart_extract_direct);
+        assert!(!loaded.reveal_after_extract);
+        assert_eq!(loaded.default_compress_format, ArchiveFormat::TarGz);
+        assert_eq!(loaded.default_compress_level, CompressionLevel::Maximum);
+        assert!(!loaded.exclude_macos_junk);
+        assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        assert_eq!(loaded.recent_archives, original.recent_archives);
+        assert_eq!(loaded.finder_menu, original.finder_menu);
+        assert_eq!(
+            loaded.double_click_archive_action,
+            DoubleClickArchiveAction::SmartExtract
+        );
+
+        let backup_file = dir.join("settings.json.bak");
+        let backup = fs::read_to_string(&backup_file).unwrap();
+        assert_eq!(backup, raw);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_atomic_save_leaves_no_tmp_files() {
+        let dir = build_temp_open_dir(Path::new("state-prefs-atomic"));
+        fs::create_dir_all(&dir).unwrap();
+        let settings_file = dir.join("settings.json");
+
+        let prefs = UserPreferences::default();
+        prefs.save_to_path(&settings_file).unwrap();
+
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names, vec!["settings.json".to_string()]);
+        assert!(!names.iter().any(|name| name.contains(".tmp")));
+
+        let raw = fs::read_to_string(&settings_file).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.is_object());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

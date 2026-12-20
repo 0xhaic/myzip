@@ -52,6 +52,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+> **测试隔离提示**：QA 或实机脚本测试偏好设置时，请通过环境变量 `MYZIP_SETTINGS_PATH=/tmp/xxx/settings.json` 与 `MYZIP_FINDER_MENU_PATH=/tmp/xxx/finder_menu.json` 指向临时文件，避免改写真实用户配置 `~/Library/Application Support/MyZip/settings.json`。
+
 ### 3. 本地开发运行
 
 ```bash
